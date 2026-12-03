@@ -279,6 +279,8 @@ struct yz_native_load_policy_cmd {
 };
 
 #define YZ_IOCTL_GET_SAFEMODE _IOC(_IOC_READ, YZ_IOCTL_MAGIC, 60, 0)
+/* Authenticated admin: primary/secondary Zygotes have been deliberately stopped. */
+#define YZ_IOCTL_PREPARE_ANDROID_RESTART _IO(YZ_IOCTL_MAGIC, 97)
 
 #define YZ_ZYGOTE_NAME_MAX 64
 #define YZ_ZYGOTE_CRASH_THRESHOLD 3

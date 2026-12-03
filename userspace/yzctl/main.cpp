@@ -10,7 +10,9 @@
 #include "host.hpp"
 #include "policy.hpp"
 #include "status.hpp"
+#include "userspace/common/runtime_guard.h"
 #include "userspace/zygisk/daemon/module_description.hpp"
+#include "userspace/zygisk/daemon_health_client.hpp"
 #include "userspace/zygisk/late_load.hpp"
 #include "userspace/zygisk/settings.hpp"
 
@@ -30,8 +32,10 @@ void usage(FILE *stream) {
           "Usage:\n"
           "  yzctl status [--json] [--modules-dir DIR] [--config FILE]\n"
           "  yzctl reload\n"
+          "  yzctl restart-android-modules\n"
           "  yzctl ensure-daemon [--abi 32|64|all]\n"
-          "  yzctl description {starting|startup-failed|kernel-unavailable|late-load-pending} "
+          "  yzctl description "
+          "{starting|startup-failed|kernel-unavailable|late-load-pending} "
           "--module-dir DIR\n"
           "  yzctl config get\n"
           "  yzctl config set KEY VALUE [KEY VALUE ...]\n");
@@ -192,6 +196,62 @@ int reload_command(int argc, bool allow_deferred = false) {
   return 0;
 }
 
+int restart_android_modules_command(int argc) {
+  if (argc != 2 || geteuid() != 0) {
+    fputs("yzctl: restart-android-modules requires root and no options\n",
+          stderr);
+    return 1;
+  }
+  yz_runtime_guard guard{};
+  if (yz_runtime_guard_capture(&guard, yz_runtime_property)) {
+    fputs("yzctl: Android must be stopped before refreshing Zygisk modules\n",
+          stderr);
+    return 1;
+  }
+  yzctl::Host host;
+  std::string error;
+  if (!host.open(&error)) {
+    // First activation: the normal authenticated launcher will scan the
+    // modules.
+    if (errno == ENODEV)
+      return 0;
+    fprintf(stderr, "yzctl: %s\n", error.c_str());
+    return 1;
+  }
+  namespace health = yukizygisk::health;
+  health::ViolaIdentityContext identity{host.native_handle()};
+  const auto results =
+      health::restart_android(health::endpoint_state_fd, &identity, 3000,
+                              health::verify_viola_identity, &identity);
+  for (unsigned index = 0; index < results.size(); ++index) {
+    const auto &reply = results[index];
+    if (reply.availability == health::Availability::Missing ||
+        reply.availability == health::Availability::Unpublished)
+      continue; // The launcher will start an absent daemon, if required.
+    const int code = reply.availability != health::Availability::Available
+                         ? (reply.error ? reply.error : EIO)
+                         : reply.snapshot.catalog_error;
+    if (code) {
+      fprintf(stderr, "yzctl: cannot refresh daemon%u modules: %s\n",
+              index == 0 ? 32 : 64, strerror(code));
+      return 1;
+    }
+  }
+  if (yz_runtime_guard_check(&guard, yz_runtime_property)) {
+    fputs("yzctl: Android resumed before module refresh completed\n", stderr);
+    return 1;
+  }
+  if (host.call(YZ_IOCTL_PREPARE_ANDROID_RESTART, nullptr) != 0) {
+    fprintf(stderr,
+            "yzctl: cannot acknowledge deliberate Android restart: %s; "
+            "the matching YukiZygisk kernel module is required\n",
+            strerror(errno));
+    return 1;
+  }
+  puts("YukiZygisk: Zygisk modules refreshed for the stopped Android runtime");
+  return 0;
+}
+
 int ensure_daemon_command(int argc, char **argv) {
   std::string abi = "all";
   for (int i = 2; i < argc; ++i) {
@@ -322,6 +382,8 @@ int main(int argc, char **argv) {
     return ensure_daemon_command(argc, argv);
   if (strcmp(argv[1], "reload") == 0)
     return reload_command(argc);
+  if (strcmp(argv[1], "restart-android-modules") == 0)
+    return restart_android_modules_command(argc);
   if (strcmp(argv[1], "description") == 0)
     return description_command(argc, argv);
   if (strcmp(argv[1], "policy-install") == 0 && (argc == 3 || argc == 4))

@@ -14,6 +14,7 @@
 namespace yukizygisk::health {
 
 inline constexpr uint8_t kRequest = 28;
+inline constexpr uint8_t kRestartAndroidRequest = 30;
 inline constexpr uint32_t kVersion = 1;
 inline constexpr int kQueryTimeoutMs = 1000;
 inline constexpr char kRecoveryDirectory[] = "/data/adb/yukizygisk/recovery";

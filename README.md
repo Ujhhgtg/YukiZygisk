@@ -33,6 +33,14 @@ Startup checks the same stopped-runtime generation through LKM loading and daemo
 
 Late-load does not inject into already running native services. ZN native targets need to execute again before injection can take effect. Module installation and updates still use the root manager's usual staging flow; this does not enable hot installation.
 
+### KernelSU soft reboot and Zygisk module updates
+
+After installing or updating Zygisk modules, choose Soft reboot in KernelSU. KernelSU stops Android, activates staged updates, and runs `post-fs-data.sh`. At this stage, `yzctl restart-android-modules` synchronously refreshes both ABI catalogs and terminates old Zygisk companions so the replacement Zygotes load the updated libraries. The authenticated launcher starts missing daemons; catalog recovery follows the same stopped-runtime checks.
+
+Refresh requires stopped primary/secondary Zygotes and no Android consumers still using the ABI's catalog in the kernel runtime snapshot. Ordinary configuration reloads keep published catalogs immutable, and a runtime generation change during library verification aborts the refresh. Native services may survive an Android restart, so ZN module membership, targets and library contents must remain unchanged; their catalog order and companions are preserved. Updating ZN modules or YukiZygisk itself still requires a full device reboot.
+
+This requires matching userspace components and LKM; fully reboot once when upgrading from an older version. Deliberate soft reboots do not increment Zygote crash counters, while existing crash history and active kernel safe mode remain intact. The scripts never stop or restart Android themselves. Restarting Zygote alone does not activate the root manager's staged updates.
+
 ## Usage
 
 - Install the Zygisk or ZN native modules you want through your root manager, then reboot.

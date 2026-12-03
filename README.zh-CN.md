@@ -33,6 +33,14 @@ YukiZygisk 支持 KernelSU 的 [late-load 模式](https://kernelsu.org/guide/mod
 
 Late-load 不会补注入已经运行的原生服务，ZN 原生目标需要重新执行后才能注入。模块安装和更新仍遵循 root 管理器原有的暂存流程，此功能不启用热安装。
 
+### KernelSU 软重启与 Zygisk 模块更新
+
+安装或更新 Zygisk 模块后，可以在 KernelSU 中选择软重启。KernelSU 先停止 Android、激活暂存更新，再执行 `post-fs-data.sh`；YukiZygisk 在这个阶段通过 `yzctl restart-android-modules` 同步刷新两个 ABI 的模块目录，结束旧版 Zygisk companion，并在新的 Zygote 中加载更新后的原生库。没有运行的 daemon 会由经过认证的启动器启动，目录恢复也遵守同一停止状态校验。
+
+刷新只允许在主/副 Zygote 已停止、内核运行记录中没有仍使用该 ABI 目录的 Android 消费者时执行。已经发布的目录在普通配置重载中仍不可变；启动状态在库校验期间发生变化时会拒绝刷新。软重启不会结束所有原生服务，因此 ZN 原生模块的集合、目标和库内容必须保持不变，其目录顺序和 companion 会保留。更新 ZN 模块或 YukiZygisk 自身仍需完整重启设备。
+
+本功能需要配套的用户空间组件和 LKM，首次从旧版升级后需完整重启一次。主动软重启不会计入 Zygote 崩溃次数；已有真实崩溃记录和已触发的内核安全模式会保留。脚本不会自行停止或重启 Android，单独重启 Zygote 也不会激活 root 管理器暂存的更新。
+
 ## 使用
 
 - 需要使用的 Zygisk 或 ZN 原生模块，照常通过 root 管理器安装，然后重启。

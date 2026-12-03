@@ -671,6 +671,7 @@ int yz_auth_begin(struct yz_auth_session *s, unsigned int request,
 		return 0;
 	if (s->role == YZ_VIOLA_ADMIN &&
 	    (request == YZ_IOCTL_RELOAD ||
+	     request == YZ_IOCTL_PREPARE_ANDROID_RESTART ||
 	     request == YZ_IOCTL_VALIDATE_FIXED_POLICY))
 		return 0;
 	if (s->role != YZ_VIOLA_DAEMON64 && s->role != YZ_VIOLA_DAEMON32)

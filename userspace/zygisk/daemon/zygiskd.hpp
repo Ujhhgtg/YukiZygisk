@@ -43,6 +43,8 @@ enum class Request : uint8_t {
   GetModuleLoadState = 27, // -> uint8_t: 0 available, 1 suspended, 2 invalid.
   GetHealth = 28,          // -> authenticated root-only daemon health snapshot.
   PatchTextV2 = 29,
+  // Root-only, stopped Android -> refreshed catalog and health.
+  RestartAndroid = 30,
 };
 
 enum class LogLevel : uint8_t {

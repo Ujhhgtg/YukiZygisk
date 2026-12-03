@@ -11,6 +11,8 @@
 #include <linux/compiler.h>
 #include <linux/errno.h>
 #include <linux/sched.h>
+#include <linux/pid.h>
+#include <linux/rcupdate.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 
@@ -114,6 +116,46 @@ bool yz_safemode_should_skip(const char *name)
 		    pid, zygote, crashes);
 	}
 	return skip;
+}
+
+int yz_safemode_prepare_android_restart(void)
+{
+	unsigned long flags;
+	int i, ret = 0;
+
+	rcu_read_lock();
+	spin_lock_irqsave(&yz_safemode_lock, flags);
+	if (yz_safemode_active) {
+		ret = -EPERM;
+		goto out;
+	}
+	for (i = 0; i < YZ_ZYGOTE_GUARD_MAX; i++) {
+		struct yz_zygote_guard *guard = &yz_zygote_guards[i];
+		struct task_struct *task;
+
+		if (strcmp(guard->name, "zygote") &&
+		    strcmp(guard->name, "zygote_secondary"))
+			continue;
+		if (guard->last_pid <= 0)
+			continue;
+		task = pid_task(find_vpid(guard->last_pid), PIDTYPE_TGID);
+		if (task && !READ_ONCE(task->exit_state)) {
+			ret = -EBUSY;
+			goto out;
+		}
+	}
+	for (i = 0; i < YZ_ZYGOTE_GUARD_MAX; i++) {
+		struct yz_zygote_guard *guard = &yz_zygote_guards[i];
+
+		if (!strcmp(guard->name, "zygote") ||
+		    !strcmp(guard->name, "zygote_secondary"))
+			/* Skip this deliberate PID change; retain real crash history. */
+			guard->last_pid = 0;
+	}
+out:
+	spin_unlock_irqrestore(&yz_safemode_lock, flags);
+	rcu_read_unlock();
+	return ret;
 }
 
 int yz_safemode_get_status(struct yz_safemode_status_cmd *cmd)

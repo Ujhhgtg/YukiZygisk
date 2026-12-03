@@ -8,11 +8,23 @@
  */
 #pragma once
 
+#include "userspace/common/runtime_guard.h"
+#include "uapi/yukizygisk.h"
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace yukizygisk::catalog {
+
+inline bool is_live_android_consumer(const yz_runtime_record &record,
+                                     uint8_t abi) {
+  // Every native module keeps its catalog identity and index across a refresh,
+  // including ordinary ZN injections such as Sui's adbd (not only early-native).
+  return record.abi == abi && record.kind == YZ_RUNTIME_KIND_ZYGOTE &&
+         record.module_id[0] == '\0' &&
+         (record.state == YZ_RUNTIME_STATE_REDIRECTED ||
+          record.state == YZ_RUNTIME_STATE_INJECTED);
+}
 
 struct Entry {
   uint32_t kind = 0;
@@ -35,9 +47,16 @@ class Catalog {
 public:
   bool initialize(const std::string &directory, uint32_t abi,
                   const std::string &boot, int lifetime_lock,
-                  bool live_consumers, std::vector<Entry> *entries);
+                  bool live_consumers, std::vector<Entry> *entries,
+                  const yz_runtime_guard *guard = nullptr,
+                  yz_runtime_property_reader read = yz_runtime_property);
   bool publish();
   bool replace(std::vector<Entry> *entries);
+  // Only Zygisk entries may change after all Android consumers have stopped.
+  // Native services can survive an Android restart and keep their old indices.
+  bool restart_android(std::vector<Entry> *entries, bool live_consumers,
+                       const yz_runtime_guard &guard,
+                       yz_runtime_property_reader read = yz_runtime_property);
   bool validate_library_fd(const std::string &path, int fd);
   [[nodiscard]] bool frozen() const { return published_; }
   [[nodiscard]] bool reboot_required() const { return reboot_required_; }

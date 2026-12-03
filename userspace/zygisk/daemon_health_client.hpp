@@ -252,7 +252,8 @@ inline bool discover(Connection &connection, int error = ENOENT) {
 
 inline std::array<QueryResult, 2>
 query_mask(endpoint::Provider provider, void *provider_context, unsigned mask,
-           int timeout_ms, IdentityVerifier verify, void *context) {
+           int timeout_ms, IdentityVerifier verify, void *context,
+           uint8_t request = kRequest) {
   using Clock = std::chrono::steady_clock;
   const auto deadline =
       Clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
@@ -335,7 +336,7 @@ query_mask(endpoint::Provider provider, void *provider_context, unsigned mask,
             connection.finish(endpoint_availability(error), error);
           continue;
         }
-        const ssize_t sent = send(connection.fd, &kRequest, sizeof(kRequest),
+        const ssize_t sent = send(connection.fd, &request, sizeof(request),
                                   MSG_DONTWAIT | MSG_NOSIGNAL);
         if (sent < 0 && (errno == EAGAIN || errno == EINTR))
           continue;
@@ -427,6 +428,13 @@ query_mask(endpoint::Provider provider, void *provider_context, unsigned mask,
 }
 
 } // namespace client_detail
+
+inline std::array<QueryResult, 2>
+restart_android(endpoint::Provider provider, void *provider_context,
+                int timeout_ms, IdentityVerifier verify, void *context) {
+  return client_detail::query_mask(provider, provider_context, 3, timeout_ms,
+                                   verify, context, kRestartAndroidRequest);
+}
 
 inline std::array<QueryResult, 2> query_all(endpoint::Provider provider,
                                             void *provider_context,

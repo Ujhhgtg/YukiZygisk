@@ -622,6 +622,8 @@ static long yukizygisk_ioctl_dispatch(struct file *file,
 		return yz_ioctl_restore_native_load_policy(uarg);
 	case YZ_IOCTL_GET_SAFEMODE:
 		return yz_ioctl_get_safemode(uarg);
+	case YZ_IOCTL_PREPARE_ANDROID_RESTART:
+		return yz_safemode_prepare_android_restart();
 	case YZ_IOCTL_GET_ROOT_STATUS:
 		return yz_ioctl_get_root_status(uarg);
 	case YZ_IOCTL_UID_SHOULD_UMOUNT:

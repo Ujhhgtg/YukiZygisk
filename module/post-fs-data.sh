@@ -148,7 +148,17 @@ fi
 
 log "starting authenticated YukiZygisk core"
 set -- launch --module-dir "$MODDIR"
-if $LATE_LOAD; then
+if late_load_runtime_stopped; then
+	# KernelSU activates pending updates before this stage. A ready daemon is
+	# reused by Viola, so refresh both ABI catalogs and discard old Zygisk
+	# companions explicitly while no Android process can retain their indices.
+	if ! "$MODDIR/bin/yzctl" restart-android-modules 9>&- >>"$LOG_FILE" 2>&1; then
+		log "could not refresh Zygisk modules for Android restart"
+		set_description startup-failed
+		exit 1
+	fi
+	set -- "$@" --runtime-guard stopped
+elif $LATE_LOAD; then
 	# Keep the stop condition through hashing, LKM relocation and daemon ready.
 	# KernelSU may stop waiting for this script when its shared deadline expires.
 	set -- "$@" --runtime-guard stopped

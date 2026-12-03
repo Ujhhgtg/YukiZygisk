@@ -88,6 +88,10 @@ pause_launch() {
     while [ -e "$fixture/pause-$1" ]; do /bin/sleep 0.01; done
 }
 if [ "$1" = launch ]; then
+    if [ "$(/bin/cat "$fixture/properties/sys.boot_completed")" = 0 ] &&
+        [ "$(/bin/cat "$fixture/properties/init.svc.zygote")" = stopped ]; then
+        [ -s "$fixture/module-refreshes" ] || exit 86
+    fi
     if [ ! -f "$fixture/allow-diagnostics-failure" ]; then
         boot="$fixture/data/adb/yukizygisk/diagnostics/current/boot_id"
         [ -s "$boot" ] &&
@@ -113,6 +117,11 @@ fi
 exit 0
 ''')
         self.write_command(self.module / "bin/yzctl", r'''
+[ "$1" != restart-android-modules ] || {
+    echo refresh >> "$fixture/module-refreshes"
+    [ ! -e "$fixture/refresh.fail" ] || exit 1
+    exit 0
+}
 [ "$1" != policy-launch-failed ] || {
     [ ! -f "$fixture/kernel-policy-error" ] ||
         cp "$fixture/kernel-policy-error" "$fixture/dev/yukizygisk-late-load/launch-policy-error"
@@ -617,6 +626,34 @@ exit 99
         self.assertEqual(self.trace(), [])
         self.assertTrue((self.state / "pending").is_file())
         self.property("init.svc.zygote_secondary", "stopped")
+        self.run_stage("post-fs-data.sh")
+        self.assertEqual(self.start_count(), 1)
+
+    def test_soft_reboot_refreshes_existing_daemons_before_launch(self) -> None:
+        self.run_stage("late-load.sh")
+        self.stop_runtime()
+        self.run_stage("post-fs-data.sh")
+        self.assertEqual((self.root / "module-refreshes").read_text(), "refresh\n")
+        self.assertEqual(self.start_count(), 1)
+
+    def test_soft_reboot_without_late_load_also_refreshes(self) -> None:
+        self.environment.pop("KSU_LATE_LOAD")
+        self.stop_runtime()
+        self.run_stage("post-fs-data.sh")
+        self.assertEqual((self.root / "module-refreshes").read_text(), "refresh\n")
+        self.assertEqual(self.start_count(), 1)
+        self.run_stage("post-fs-data.sh")
+        self.assertEqual((self.root / "module-refreshes").read_text(), "refresh\nrefresh\n")
+        self.assertEqual(self.start_count(), 1)
+
+    def test_refresh_failure_preserves_pending_activation(self) -> None:
+        self.run_stage("late-load.sh")
+        self.stop_runtime()
+        (self.root / "refresh.fail").touch()
+        self.run_stage("post-fs-data.sh", expected=1)
+        self.assertTrue((self.state / "pending").exists())
+        self.assertEqual(self.trace(), [])
+        (self.root / "refresh.fail").unlink()
         self.run_stage("post-fs-data.sh")
         self.assertEqual(self.start_count(), 1)
 

@@ -143,6 +143,37 @@ json::Value entries_json(const std::vector<Entry> &entries) {
   return value;
 }
 
+bool preserve_native_entries(const json::Value &previous,
+                             std::vector<Entry> *entries) {
+  std::vector<std::string> before, after;
+  for (const auto &value : previous.a)
+    if (value.at("kind").u32_or(0) != 1)
+      before.push_back(json::dump(value));
+  for (const auto &entry : *entries)
+    if (entry.kind != 1)
+      after.push_back(json::dump(entry_json(entry)));
+  std::sort(before.begin(), before.end());
+  std::sort(after.begin(), after.end());
+  if (before != after)
+    return false;
+  std::vector<Entry> ordered;
+  for (const auto &entry : *entries)
+    if (entry.kind == 1)
+      ordered.push_back(entry);
+  for (const auto &value : previous.a) {
+    if (value.at("kind").u32_or(0) == 1)
+      continue;
+    const auto serialized = json::dump(value);
+    const auto found =
+        std::find_if(entries->begin(), entries->end(), [&](const Entry &entry) {
+          return json::dump(entry_json(entry)) == serialized;
+        });
+    ordered.push_back(*found);
+  }
+  *entries = std::move(ordered);
+  return true;
+}
+
 bool same_file(const struct stat &left, const struct stat &right) {
   return left.st_dev == right.st_dev && left.st_ino == right.st_ino &&
          left.st_size == right.st_size && left.st_uid == right.st_uid &&
@@ -258,7 +289,9 @@ bool Catalog::fingerprints(std::vector<Entry> *entries) {
 
 bool Catalog::initialize(const std::string &directory, uint32_t abi,
                          const std::string &boot, int lifetime_lock,
-                         bool live_consumers, std::vector<Entry> *entries) {
+                         bool live_consumers, std::vector<Entry> *entries,
+                         const yz_runtime_guard *guard,
+                         yz_runtime_property_reader read) {
   directory_ = directory;
   boot_ = boot;
   abi_ = abi;
@@ -320,6 +353,14 @@ bool Catalog::initialize(const std::string &directory, uint32_t abi,
       }
       used[index] = true;
       ordered.push_back((*entries)[index]);
+    }
+    if (!matched && (!marked || saved.at("published").b) && !live_consumers &&
+        guard && guard->enabled &&
+        preserve_native_entries(saved.at("entries"), entries) &&
+        yz_runtime_guard_check(guard, read) == 0) {
+      // A daemon lost during the Android stop must be able to recover too.
+      // Preserve the kernel boot marker; only Zygisk consumers are replaced.
+      return save(*entries, saved.at("published").b);
     }
     if (!matched || (marked && !saved.at("published").b)) {
       return failure(ESTALE, true);
@@ -443,6 +484,39 @@ bool Catalog::replace(std::vector<Entry> *entries) {
     return true;
   }
   return save(*entries, false);
+}
+
+bool Catalog::restart_android(std::vector<Entry> *entries, bool live_consumers,
+                              const yz_runtime_guard &guard,
+                              yz_runtime_property_reader read) {
+  if (!guard.enabled || live_consumers) {
+    errno = EBUSY;
+    return false;
+  }
+  int guarded = yz_runtime_guard_check(&guard, read);
+  if (guarded) {
+    errno = -guarded;
+    return false;
+  }
+  if (!fingerprints(entries))
+    return false;
+  // Preserve native entries and their order: an early native service and its
+  // companion may remain alive through KernelSU's stop/start sequence.
+  if (!preserve_native_entries(entries_json(entries_), entries)) {
+    errno = ESTALE;
+    return false;
+  }
+  // KernelSU can stop waiting for post-fs-data while libraries are being
+  // hashed.
+  guarded = yz_runtime_guard_check(&guard, read);
+  if (guarded) {
+    errno = -guarded;
+    return false;
+  }
+  if (!save(*entries, published_))
+    return false;
+  reboot_required_ = false;
+  return true;
 }
 
 bool Catalog::validate_library_fd(const std::string &path, int fd) {

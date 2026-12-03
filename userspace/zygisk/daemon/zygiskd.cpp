@@ -729,8 +729,7 @@ bool publish_native_targets() {
 }
 #endif // #if defined(__LP64__)
 
-bool rescan_modules(bool initial = false) {
-  const bool frozen = g_catalog.frozen();
+std::vector<yukizygisk::catalog::Entry> scan_catalog() {
   const auto modules = scan_modules();
   std::vector<NativeModule> scanned = scan_native_modules();
   std::vector<yukizygisk::catalog::Entry> entries;
@@ -757,12 +756,29 @@ bool rescan_modules(bool initial = false) {
     entry.has_companion = module.has_companion;
     entries.push_back(std::move(entry));
   }
+  return entries;
+}
+
+void update_crash_modules() {
+  std::vector<yukizygisk::crash::Module> crash_modules;
+  crash_modules.reserve(g_modules.size() + g_native_modules.size());
+  for (const auto &module : g_modules)
+    crash_modules.push_back({module.name, module.lib_path, {}, true});
+  for (const auto &module : g_native_modules)
+    crash_modules.push_back({module.module_id, module.lib_path});
+  g_crash_monitor.set_modules(std::move(crash_modules));
+}
+
+bool rescan_modules(bool initial = false) {
+  const bool frozen = g_catalog.frozen();
+  auto entries = scan_catalog();
   const bool catalog_ok =
       initial
           ? g_catalog.initialize(yukizygisk::health::kRecoveryDirectory,
                                  sizeof(void *) == 8 ? 2 : 1,
                                  yukizygisk::crash::boot_id(), g_lifetime_lock,
-                                 have_live_runtime_consumers(), &entries)
+                                 have_live_runtime_consumers(), &entries,
+                                 &g_startup_guard)
           : g_catalog.replace(&entries);
   if (!catalog_ok) {
     DLOGE("module catalog unavailable: errno=%d reboot_required=%d", errno,
@@ -789,13 +805,7 @@ bool rescan_modules(bool initial = false) {
   if (!publish_native_targets())
     return false;
 #endif // #if defined(__LP64__)
-  std::vector<yukizygisk::crash::Module> crash_modules;
-  crash_modules.reserve(g_modules.size() + g_native_modules.size());
-  for (const auto &module : g_modules)
-    crash_modules.push_back({module.name, module.lib_path, {}, true});
-  for (const auto &module : g_native_modules)
-    crash_modules.push_back({module.module_id, module.lib_path});
-  g_crash_monitor.set_modules(std::move(crash_modules));
+  update_crash_modules();
   DLOGI("found %zu zygisk module(s), %zu native module(s) for %s",
         g_modules.size(), g_native_modules.size(), kAbi);
   return true;
@@ -1650,10 +1660,7 @@ bool have_live_runtime_consumers() {
     return true;
   return std::any_of(
       snapshot.records.begin(), snapshot.records.end(), [](const auto &record) {
-        return record.abi == kRuntimeAbi && record.module_id[0] == '\0' &&
-               (record.flags & YZ_RUNTIME_F_EARLY_NATIVE) == 0 &&
-               (record.state == YZ_RUNTIME_STATE_REDIRECTED ||
-                record.state == YZ_RUNTIME_STATE_INJECTED);
+        return yukizygisk::catalog::is_live_android_consumer(record, kRuntimeAbi);
       });
 }
 
@@ -2097,13 +2104,40 @@ yukizygisk::health::Snapshot daemon_health_snapshot() {
   return snapshot;
 }
 
-void send_health(int client) {
+int restart_android_modules() {
+  yz_runtime_guard guard{};
+  int result = yz_runtime_guard_capture(&guard, yz_runtime_property);
+  if (result)
+    return -result;
+  // The kernel snapshot also covers vendor/WebView Zygotes still using this
+  // ABI's module indices. Primary/secondary property checks alone are not
+  // enough.
+  const bool live = have_live_runtime_consumers();
+  auto entries = scan_catalog();
+  if (!g_catalog.restart_android(&entries, live, guard))
+    return errno;
+  for (auto &companion : g_companions)
+    reset_companion(companion, true);
+  g_companions.clear();
+  g_modules.clear();
+  for (const auto &entry : entries)
+    if (entry.kind == 1)
+      g_modules.push_back({entry.id, entry.library});
+  update_crash_modules();
+  DLOGI("Android restart: refreshed %zu Zygisk module(s)", g_modules.size());
+  return 0;
+}
+
+void send_health(int client, bool restart_android = false) {
   struct ucred credentials{};
   socklen_t size = sizeof(credentials);
   if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0 ||
       size != sizeof(credentials) || credentials.uid != 0)
     return;
-  const auto snapshot = daemon_health_snapshot();
+  const int restart_error = restart_android ? restart_android_modules() : 0;
+  auto snapshot = daemon_health_snapshot();
+  if (restart_error)
+    snapshot.catalog_error = restart_error;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
   const auto *data = reinterpret_cast<const unsigned char *>(&snapshot);
@@ -2174,6 +2208,9 @@ void handle_client(int client) {
   switch (request) {
   case zygiskd::Request::GetHealth:
     send_health(client);
+    break;
+  case zygiskd::Request::RestartAndroid:
+    send_health(client, true);
     break;
   case zygiskd::Request::GetModuleCount: {
     uint32_t n = static_cast<uint32_t>(g_modules.size());

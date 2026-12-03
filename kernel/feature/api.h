@@ -55,6 +55,7 @@ int yz_load_policy_allow_module(struct task_struct *task, struct file *dir,
 				const struct cred *cred);
 int yz_safemode_get_status(struct yz_safemode_status_cmd *cmd);
 int yz_safemode_get_variants(struct yz_zygote_variants_cmd *cmd);
+int yz_safemode_prepare_android_restart(void);
 int yz_runtime_query(struct yz_runtime_record *entries, u32 capacity,
 		     struct yz_runtime_query_cmd *query);
 int yz_runtime_report(const struct yz_runtime_report_cmd *report);
