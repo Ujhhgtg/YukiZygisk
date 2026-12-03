@@ -204,6 +204,40 @@ bool identity_error(int error) {
          error == ELOOP || error == EACCES;
 }
 
+bool fingerprint_fd(int fd, const std::string &path, std::string *digest,
+                    std::string *identity) {
+  struct stat before{}, after{}, named{};
+  if (fstat(fd, &before) != 0)
+    return false;
+  if (!S_ISREG(before.st_mode) || before.st_uid != 0) {
+    errno = EACCES;
+    return false;
+  }
+  Sha256 hash;
+  std::array<unsigned char, 32768> bytes{};
+  off_t offset = 0;
+  while (true) {
+    const ssize_t count = pread(fd, bytes.data(), bytes.size(), offset);
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count < 0)
+      return false;
+    if (count == 0)
+      break;
+    hash.update(bytes.data(), static_cast<size_t>(count));
+    offset += count;
+  }
+  if (fstat(fd, &after) != 0 || stat(path.c_str(), &named) != 0 ||
+      !same_file(before, after) || !same_file(after, named)) {
+    errno = ESTALE;
+    return false;
+  }
+  *digest = hash.finish();
+  if (identity != nullptr)
+    *identity = file_identity(after);
+  return true;
+}
+
 } // namespace
 
 std::string sha256(const std::string &text) {
@@ -218,39 +252,10 @@ bool fingerprint_file(const std::string &path, std::string *digest,
   const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0)
     return false;
-  struct stat before{}, after{}, named{};
-  bool ok = fstat(fd, &before) == 0;
-  if (ok && (!S_ISREG(before.st_mode) || before.st_uid != 0)) {
-    ok = false;
-    errno = EACCES;
-  }
-  Sha256 hash;
-  std::array<unsigned char, 32768> bytes{};
-  while (ok) {
-    const ssize_t count = read(fd, bytes.data(), bytes.size());
-    if (count < 0 && errno == EINTR)
-      continue;
-    if (count < 0) {
-      ok = false;
-      break;
-    }
-    if (count == 0)
-      break;
-    hash.update(bytes.data(), static_cast<size_t>(count));
-  }
-  if (ok) {
-    ok = fstat(fd, &after) == 0 && stat(path.c_str(), &named) == 0 &&
-         same_file(before, after) && same_file(after, named);
-    if (!ok)
-      errno = ESTALE;
-  }
+  const bool ok = fingerprint_fd(fd, path, digest, identity);
   const int error = errno;
   close(fd);
-  if (ok) {
-    *digest = hash.finish();
-    if (identity != nullptr)
-      *identity = file_identity(after);
-  } else
+  if (!ok)
     errno = error;
   return ok;
 }
@@ -478,6 +483,18 @@ bool Catalog::replace(std::vector<Entry> *entries) {
     if (previous != current) {
       return failure(ESTALE, true);
     }
+    std::vector<bool> used(entries->size(), false);
+    for (auto &existing : entries_) {
+      const auto serialized = json::dump(entry_json(existing));
+      for (size_t index = 0; index < entries->size(); ++index) {
+        if (!used[index] &&
+            json::dump(entry_json((*entries)[index])) == serialized) {
+          used[index] = true;
+          existing.library_identity = (*entries)[index].library_identity;
+          break;
+        }
+      }
+    }
     *entries = entries_;
     verified_ = true;
     last_error_ = 0;
@@ -530,8 +547,19 @@ bool Catalog::validate_library_fd(const std::string &path, int fd) {
       [&](const auto &candidate) { return candidate.library == path; });
   if (reboot_required_ || entry == entries_.end() || !S_ISREG(status.st_mode) ||
       status.st_uid != 0 || entry->library_identity.empty() ||
-      file_identity(status) != entry->library_identity) {
+      entry->library_sha256.empty()) {
     return failure(ESTALE, true);
+  }
+  if (file_identity(status) != entry->library_identity) {
+    // Hot module updates may replace the module directory with an identical
+    // native library (new inode/timestamps, same SHA-256). Re-verify content
+    // without moving fd's offset and refresh the cached stat identity.
+    std::string digest, identity;
+    if (!fingerprint_fd(fd, path, &digest, &identity) ||
+        digest != entry->library_sha256) {
+      return failure(ESTALE, true);
+    }
+    entry->library_identity = std::move(identity);
   }
   last_error_ = 0;
   return true;

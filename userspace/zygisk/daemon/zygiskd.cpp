@@ -956,7 +956,15 @@ bool send_module_image(int client, int fd) {
 }
 
 int copy_file_to_memfd(const std::string &path) {
-  int src = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  int src = -1;
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    src = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (src >= 0 ||
+        (errno != ENOENT && errno != ENOTDIR && errno != ESTALE))
+      break;
+    if (attempt + 1 < 6)
+      usleep(10000);
+  }
   if (!g_catalog.validate_library_fd(path, src)) {
     DLOGE("module memfd: open failed path=%s err=%s", path.c_str(),
           strerror(errno));

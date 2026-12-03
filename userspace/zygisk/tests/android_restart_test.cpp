@@ -92,6 +92,23 @@ int main() {
   assert(old_library >= 0 &&
          active.validate_library_fd(wekit.library, old_library));
 
+  // Hot-installing a module with identical native library bytes replaces its
+  // inode/timestamps without changing its catalog SHA-256.
+  replace(wekit.library, "old wekit");
+  const int hot_library = open(wekit.library.c_str(), O_RDONLY);
+  assert(hot_library >= 0 &&
+         active.validate_library_fd(wekit.library, hot_library));
+  assert(lseek(hot_library, 0, SEEK_CUR) == 0);
+  assert(!active.reboot_required());
+  assert(active.replace(&entries) && !active.reboot_required());
+  // Even with identical content, an unlinked stale fd must still be rejected.
+  catalog::Catalog unlinked_check;
+  assert(unlinked_check.initialize(directory, 2, boot, lock, false, &entries));
+  assert(unlinked_check.publish());
+  assert(!unlinked_check.validate_library_fd(wekit.library, old_library) &&
+         errno == ESTALE && unlinked_check.reboot_required());
+  close(hot_library);
+
   replace(wekit.library, "updated wekit");
   replace(vector.library, "updated vector");
   // An ordinary config reload must still reject module replacement in a live
