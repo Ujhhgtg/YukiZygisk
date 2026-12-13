@@ -47,7 +47,12 @@ netlink = r'''
 
 struct Packet { std::vector<char> data; uint32_t sender = 0; int error = 0; };
 static std::deque<Packet> packets;
+static constexpr uint8_t kRuntimeAbi = 2;
 static std::vector<uint32_t> generations;
+static std::vector<uint32_t> cleared_ns_generations;
+static void clear_clean_mount_ns(uint32_t generation) {
+    cleared_ns_generations.push_back(generation);
+}
 static ssize_t fake_recvfrom(int, void *buffer, size_t capacity, int flags,
                              sockaddr *address, socklen_t *length) {
     assert((flags & MSG_DONTWAIT) != 0);
@@ -63,7 +68,8 @@ static ssize_t fake_recvfrom(int, void *buffer, size_t capacity, int flags,
     memcpy(buffer, packet.data.data(), packet.data.size());
     return static_cast<ssize_t>(packet.data.size());
 }
-static void enqueue(uint32_t type, uint32_t generation, uint32_t sender = 0) {
+static void enqueue(uint32_t type, uint32_t generation, uint32_t sender = 0,
+                    uint8_t abi = kRuntimeAbi) {
     Packet packet;
     packet.sender = sender;
     packet.data.resize(NLMSG_SPACE(sizeof(yz_zygote_exit_event)));
@@ -73,6 +79,7 @@ static void enqueue(uint32_t type, uint32_t generation, uint32_t sender = 0) {
     yz_zygote_exit_event event{};
     event.event.type = type;
     event.generation = generation;
+    event.abi = abi;
     memcpy(packet.data.data(), &header, sizeof(header));
     memcpy(packet.data.data() + NLMSG_HDRLEN, &event, sizeof(event));
     packets.push_back(packet);
@@ -100,12 +107,13 @@ static pid_t g_compat_pid = -1;
 int main() {
     enqueue(YZ_EV_SPECIALIZE, 0);
     enqueue(YZ_EV_ZYGOTE_EXIT, 99, 1234);
-    enqueue(YZ_EV_ZYGOTE_EXIT, 7);
+    enqueue(YZ_EV_ZYGOTE_EXIT, 7, 0, kRuntimeAbi);
     packets.push_back({{}, 0, EINTR});
-    enqueue(YZ_EV_ZYGOTE_EXIT, 8);
+    enqueue(YZ_EV_ZYGOTE_EXIT, 8, 0, 1);
     nl_drain(1);
     assert(packets.empty());
     assert((generations == std::vector<uint32_t>{7, 8}));
+    assert((cleared_ns_generations == std::vector<uint32_t>{7}));
     nl_drain(1);
     std::cout << "PASS: kernel event backlog, sender validation and interrupted receive\n";
 }
@@ -127,6 +135,16 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
     guard_header.write_text((root / 'userspace/zygisk/late_load.hpp').read_text().replace(
         '/dev/yukizygisk-late-load', str(activation)))
     config = build / 'config/yzconfig.json'
+    policy_dir = config.parent / 'policy'
+    boot = policy_dir / 'boot'
+    reboot_required = policy_dir / 'reboot-required'
+    boot_id_file = build / 'kernel-boot-id'
+    boot_sequence = 0
+
+    def current_boot_id():
+        return f'00112233-4455-4677-8899-{boot_sequence:012x}'
+
+    boot_id_file.write_text(current_boot_id() + '\n')
     module = build / 'modules/yukizygisk'
     module.mkdir(parents=True)
     incoming = build / 'modules_update/yukizygisk'
@@ -135,13 +153,12 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         settings.read_text().replace('/data/adb/yukizygisk', str(config.parent))
         .replace('/data/adb/modules/yukizygisk', str(module))
         .replace('/data/adb/modules_update/yukizygisk', str(incoming)))
-    dev = build / 'dev'
-    dev.mkdir()
-    boot = dev / 'policy.boot'
-    reboot_required = dev / 'policy.reboot-required'
     fixed_policy = settings.with_name('fixed_policy.hpp')
-    (guard_header.parent / fixed_policy.name).write_text(fixed_policy.read_text().replace(
-        '/dev/yukizygisk-policy.', str(dev / 'policy.')))
+    assert '/dev/' not in fixed_policy.read_text()
+    (guard_header.parent / fixed_policy.name).write_text(
+        fixed_policy.read_text()
+        .replace('/data/adb/yukizygisk', str(config.parent))
+        .replace('/proc/sys/kernel/random/boot_id', str(boot_id_file)))
     cli_sources = build / 'yzctl-src'
     shutil.copytree(root / 'userspace/yzctl', cli_sources)
     for source in (*cli_sources.glob('*.cpp'), *cli_sources.glob('*.hpp')):
@@ -204,18 +221,35 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
         return result
 
+    BOOT_HEADER_SIZE = 72
+    BOOT_MAGIC = 0x50425a59
+
+    def unpack_boot(data):
+        assert len(data) > BOOT_HEADER_SIZE
+        magic, header_ver, raw_id = struct.unpack_from('=II64s', data, 0)
+        assert magic == BOOT_MAGIC and header_ver == 1
+        recorded_id = raw_id.split(b'\x00', 1)[0].decode()
+        assert recorded_id == current_boot_id()
+        return data[BOOT_HEADER_SIZE:]
+
+    def boot_enabled(path=boot):
+        payload = unpack_boot(path.read_bytes())
+        return struct.unpack_from('=II', payload)[1]
+
     def full_reboot():
-        for marker in dev.iterdir():
-            marker.unlink()
+        global boot_sequence
+        boot_sequence += 1
+        boot_id_file.write_text(current_boot_id() + '\n')
 
     for extra in ('--help', 'unexpected'):
         cli_run('policy-boot', extra, code=2)
-        assert not list(dev.iterdir()) and not config.parent.exists()
+        assert not config.parent.exists()
+    policy_dir.mkdir(parents=True)
     os.mkfifo(boot, 0o600)
     cli_run('policy-boot', code=1)
     boot.unlink()
     cli_run('policy-boot')
-    original = boot.read_bytes()
+    original = unpack_boot(boot.read_bytes())
     config.parent.mkdir(exist_ok=True)
     rules = module / 'sepolicy.rule'
     # An unreadable configuration cannot authorize an unsafe staged rule, even
@@ -259,7 +293,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         recovered = json.loads(cli_run('config', 'get').stdout)
         assert not recovered['fixed_sepolicy'] and config.read_text() == baseline
         assert not rules.exists() and not unsafe.exists()
-        assert set(config.parent.iterdir()) == {config, config.with_suffix('.json.lock')}
+        assert set(config.parent.iterdir()) == {config, config.with_suffix('.json.lock'), policy_dir}
         cli_run('config', 'set', 'fixed_sepolicy', 'false')
         full_reboot()
         cli_run('policy-boot')
@@ -287,14 +321,14 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
     incoming.rmdir()
     os.link(rules, backup)
     cli_run('policy-boot', rule_lookup='before-link', code=1)
-    assert backup.read_text() == approved_rules and boot.read_bytes() == original
+    assert backup.read_text() == approved_rules and unpack_boot(boot.read_bytes()) == original
     backup.unlink()
     upgrade = module.with_suffix('.upgrade')
     upgrade.mkdir()
     (upgrade / rules.name).write_text(approved_rules)
     cli_run('policy-boot', rule_lookup='before-upgrade', code=1)
     old_module = module.with_suffix('.old')
-    assert not rules.samefile(old_module / rules.name) and boot.read_bytes() == original
+    assert not rules.samefile(old_module / rules.name) and unpack_boot(boot.read_bytes()) == original
     cli_run('policy-boot')
     shutil.rmtree(old_module)
     # The host scans the module directory before any boot hook. Restoring the
@@ -360,7 +394,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         incoming.rename(module)
         full_reboot()
         cli_run('policy-boot')
-        assert struct.unpack_from('=II', boot.read_bytes())[1] == 1 and not reboot_required.exists()
+        assert boot_enabled() == 1 and not reboot_required.exists()
         assert config.read_bytes() == preference and rules.read_text() == approved_rules
         old_module.rename(incoming)
 
@@ -388,7 +422,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
             cli_run('policy-boot', stop_before_retire=True, code=75)
             assert config.with_suffix('.json.commit.v2').exists() and not boot.exists()
         cli_run('policy-boot')
-        assert struct.unpack_from('=II', boot.read_bytes())[1] == 1
+        assert boot_enabled() == 1
         assert not any(journal.exists() for journal in journals)
         assert json.loads(cli_run('config', 'get').stdout)['denylist_mode'] == 2
         assert rules.read_text() == approved_rules and staged_rules.read_bytes() == rules.read_bytes()
@@ -460,7 +494,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         keep = generation in ('matching', 'rules-only', 'pending')
         assert json.loads(cli_run('config', 'get').stdout) == {**saved, 'fixed_sepolicy': keep}
         assert rules.exists() == keep and not intent.exists() and not next_config.exists()
-        assert struct.unpack_from('=II', boot.read_bytes())[1] == (keep and generation != 'pending')
+        assert boot_enabled() == (keep and generation != 'pending')
         incoming.mkdir()
         cli_run('config', 'set', 'fixed_sepolicy', 'true', 'denylist_mode', '0',
                 control='policy-ready')
@@ -550,10 +584,11 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
     cli_run('config', 'set', 'fixed_sepolicy', 'false')
     full_reboot()
     cli_run('policy-boot')
+    boot_snapshot = boot.read_bytes()
     cli_run('config', 'set', 'fixed_sepolicy', 'true', control='policy-ready')
     config.write_text('{"fixed_sepolicy":true}')
     cli_run('policy-boot')
-    assert boot.read_bytes() == original
+    assert boot.read_bytes() == boot_snapshot and unpack_boot(boot_snapshot) == original
     config.chmod(0o664)
     rules.write_text('old fixed grant\n')
     before = (config.read_bytes(), rules.read_bytes())
@@ -651,7 +686,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
             config.write_text(damaged)
         cli_run(*command)
         recovered = json.loads(config.read_text())
-        assert not recovered['fixed_sepolicy'] and not rules.exists() and boot.read_bytes() == original
+        assert not recovered['fixed_sepolicy'] and not rules.exists() and unpack_boot(boot.read_bytes()) == original
         assert not reboot_required.exists()  # A comment grants no permissions.
         if damaged and 'custom' in damaged:
             assert recovered['custom'] == 9
@@ -684,17 +719,19 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         full_reboot()
         config.write_text('{}')
         cli_run('policy-boot')
+        boot_snapshot = boot.read_bytes()
+        assert unpack_boot(boot_snapshot) == original
         rules.write_text(approved_rules)
         config.write_text('{"fixed_sepolicy":true}')
         cli_run('policy-boot')
-        assert boot.read_bytes() == original and not reboot_required.exists()
+        assert boot.read_bytes() == boot_snapshot and not reboot_required.exists()
         if remove_before_disable:
             rules.unlink()
             cli_run('policy-boot')  # An empty rescan cannot undo the earlier grants.
         cli_run('config', 'set', 'fixed_sepolicy', 'false')
         assert reboot_required.is_file() and not rules.exists()
         cli_run('policy-boot')
-        assert reboot_required.is_file() and boot.read_bytes() == original
+        assert reboot_required.is_file() and boot.read_bytes() == boot_snapshot
 
     # The host scans the live rule before policy-boot or an earlier config repair.
     for damaged, first_command in ((None, ('policy-boot',)), ('{', ('config', 'get')),
@@ -706,20 +743,45 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
             config.write_text(damaged)
         rules.write_text('previously loaded rules\n')
         if first_command == ('config', 'get'):
-            dev.rmdir()
+            policy_dir.chmod(0o777)
             cli_run(*first_command, code=1)
             assert rules.read_text() == 'previously loaded rules\n' and config.read_text() == damaged
-            dev.mkdir()
+            policy_dir.chmod(0o700)
         cli_run(*first_command)
         assert reboot_required.is_file() and not rules.exists()
         cli_run('policy-boot')
+        boot_snapshot = boot.read_bytes()
         cli_run('policy-boot')  # Soft reboot retains the notice and the selected mode.
-        assert boot.read_bytes() == original and reboot_required.is_file()
+        assert boot.read_bytes() == boot_snapshot and unpack_boot(boot_snapshot) == original and reboot_required.is_file()
         assert not json.loads(config.read_text())['fixed_sepolicy']
         full_reboot()
+        # Before policy-boot runs on the new boot, stale persisted reboot-required must already report inactive.
+        assert reboot_required.is_file()
+        assert not json.loads(cli_run('status', '--json', code=1).stdout)['policy']['reboot_required']
+        # A corrupted marker must fail closed instead of silently clearing the warning.
+        reboot_required.write_text('not a valid boot id\n')
+        assert json.loads(cli_run('status', '--json', code=1).stdout)['policy']['reboot_required']
+        saved_boot_id = boot_id_file.read_text()
+        reboot_required.write_text(saved_boot_id)
+        reboot_required.chmod(0o600)
+        boot_id_file.write_text('\n')
+        assert json.loads(cli_run('status', '--json', code=1).stdout)['policy']['reboot_required']
+        reboot_required.unlink()
+        assert not json.loads(cli_run('status', '--json', code=1).stdout)['policy']['reboot_required']
+        boot_id_file.write_text(saved_boot_id)
+        scan = policy_dir / 'scan'
+        scan.write_text('1')
+        scan.chmod(0o644)
+        rules.write_text('untrusted rules\n')
+        rules.chmod(0o644)
+        cli_run('policy-boot')
+        assert reboot_required.is_file() and not rules.exists()
+        assert (scan.stat().st_mode & 0o777) == 0o600 and scan.read_text().startswith(saved_boot_id)
+        full_reboot()
+        reboot_required.unlink()
         rules.touch()  # A published empty withdrawal grants nothing.
         cli_run('policy-boot')
-        assert boot.read_bytes() == original and not reboot_required.exists()
+        assert unpack_boot(boot.read_bytes()) == original and not reboot_required.exists()
 
     # Stop the actual writer with a durable intent but before its rules rename.
     for replaced in (False, True):
@@ -757,7 +819,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         if entry == 'published-writable':
             rules.with_suffix('.rule.switch').replace(rules)
             rules.chmod(0o664)
-        # Losing /dev state must not prevent recovery of the on-disk intent.
+        # Rotating boot_id across a full reboot must not prevent recovery of the on-disk intent.
         full_reboot()
         cli_run('policy-boot')
         recovered = json.loads(cli_run('config', 'get').stdout)
@@ -767,7 +829,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         assert not list(config.parent.glob('yzconfig.json.commit*'))
         assert not list(module.glob('sepolicy.rule.*'))
         cli_run('policy-boot')
-        assert struct.unpack_from('=II', boot.read_bytes())[1] == 0
+        assert boot_enabled() == 0
 
     # Recover on either side of the rules rename, including older and damaged journals.
     for phase in ('prepared', 'published', 'committed', 'replaced-rules',
@@ -815,7 +877,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         # A roll-forward with the old rule pinned can prove that a grant was removed.
         assert reboot_required.is_file() == (not valid or phase in ('published', 'committed'))
         cli_run('policy-boot')
-        _, enabled = struct.unpack_from('=II', boot.read_bytes())
+        enabled = boot_enabled()
         assert enabled == int(valid)
 
     # An in-place restore keeps the inode. Pending config/rules must not
@@ -872,7 +934,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
             assert os.strerror(errno.ESTALE) in result.stderr
         assert (rules.stat().st_ino, rules.read_bytes(), config.read_bytes()) == previous
         cli_run('policy-boot')
-        assert struct.unpack_from('=II', boot.read_bytes())[1] == int(clean)
+        assert boot_enabled() == int(clean)
         assert json.loads(config.read_text()) == {**restored, 'fixed_sepolicy': clean}
         assert rules.exists() == clean and reboot_required.exists() != clean
         cli_run('policy-boot')
@@ -910,7 +972,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
                 cli_run('policy-install', 'ksu')
             cli_run('policy-boot')
             assert config.read_bytes() == preference and reboot_required.exists()
-            deferred = boot.read_bytes()
+            deferred = unpack_boot(boot.read_bytes())
             assert struct.unpack_from('=II', deferred)[1] == 0
             inert = rules.read_text()
             assert inert and all(line.startswith('#') for line in inert.splitlines())
@@ -919,15 +981,16 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
             assert rules.read_text() == inert and config.read_bytes() == preference
             full_reboot()
             cli_run('policy-boot')
-            assert boot.read_bytes() == deferred and not reboot_required.exists()
+            deferred_boot = boot.read_bytes()
+            assert unpack_boot(deferred_boot) == deferred and not reboot_required.exists()
             cli_run('policy-refresh', control='policy-ready')
             assert config.read_bytes() == preference and 'allow domain ' in rules.read_text()
             assert (' memfd_file ' in rules.read_text()) != was_present
             cli_run('policy-boot')
-            assert boot.read_bytes() == deferred
+            assert boot.read_bytes() == deferred_boot
             full_reboot()
             cli_run('policy-boot')
-            assert struct.unpack_from('=II', boot.read_bytes())[1] == 1
+            assert boot_enabled() == 1
     memfd.unlink(missing_ok=True)
     incoming.mkdir()
     for retired in ('test_daemon',):
@@ -940,13 +1003,13 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         assert not boot.exists() and rules.read_bytes() == approved
         context_node.touch()
         cli_run('policy-boot', reject_context=retired)
-        assert struct.unpack_from('=II', boot.read_bytes())[1] == 0 and reboot_required.exists()
+        assert boot_enabled() == 0 and reboot_required.exists()
         assert config.read_bytes() == preference and staged.read_bytes() == rules.read_bytes()
         assert rules.read_text() == '# YukiZygisk fixed policy pending revalidation\n'
         full_reboot()
         staged.write_bytes(approved)
         cli_run('policy-boot', reject_context=retired)
-        assert struct.unpack_from('=II', boot.read_bytes())[1] == 0 and not reboot_required.exists()
+        assert boot_enabled() == 0 and not reboot_required.exists()
         assert staged.read_bytes() == rules.read_bytes()
         staged.write_bytes(approved)
         cli_run('policy-refresh', control='policy-ready', reject_context=retired, code=1)
@@ -955,8 +1018,9 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         assert rules.read_bytes() == staged.read_bytes() == approved
     staged.unlink()
     incoming.rmdir()
-    boot.write_bytes(bytes(len(original)))
+    boot.write_bytes(bytes(BOOT_HEADER_SIZE + len(original)))
     cli_run('policy-boot', code=1)
+    boot.unlink()
     full_reboot()
     config.write_text('{')
     rules.write_text('rules loaded before deferred activation\n')
@@ -1097,8 +1161,8 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         if install:
             pending.rename(activation / 'active')
         subprocess.run(late_script, check=True, timeout=10, env=late_env)
-        scan = dev / 'policy.scan'
-        assert scan.read_bytes() == rules.read_bytes()
+        scan = policy_dir / 'scan'
+        assert scan.read_bytes() == (current_boot_id() + '\n').encode() + rules.read_bytes()
         cli_run('config', 'set', 'fixed_sepolicy', 'false', code=75,
                 control='policy-ready', stop_before_publish=True)
         assert json.loads(cli_run('config', 'get').stdout)['fixed_sepolicy']
@@ -1148,14 +1212,14 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         assert json.loads(cli_run('config', 'get').stdout) == candidate
         assert (config.stat().st_ino, rules.stat().st_ino, rules.read_bytes()) == installed
         assert config.with_suffix('.json.lock').stat().st_size == 0 and not reboot_required.exists()
-        assert set(config.parent.iterdir()) == {config, config.with_suffix('.json.lock')}
+        assert set(config.parent.iterdir()) == {config, config.with_suffix('.json.lock'), policy_dir}
         assert set(module.iterdir()) == {rules}
     cli_run('config', 'set', 'fixed_sepolicy', 'false')
     assert json.loads(cli_run('config', 'get').stdout) == {**candidate, 'fixed_sepolicy': False}
     assert config.stat().st_size <= limit and not rules.exists() and reboot_required.exists()
     full_reboot()
     cli_run('policy-boot')
-    assert not reboot_required.exists() and struct.unpack_from('=II', boot.read_bytes())[1] == 0
+    assert not reboot_required.exists() and boot_enabled() == 0
     cli_run('config', 'set', 'fixed_sepolicy', 'true', control='policy-ready')
 
     # Older writers could leave an oversized intent on either side of the
@@ -1193,7 +1257,7 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
             assert config.read_bytes() == old_config
             assert (rules.stat().st_ino, rules.read_bytes()) == old_rules
         assert reboot_required.exists() == (phase != 'prepared')
-        assert set(config.parent.iterdir()) == {config, config.with_suffix('.json.lock')}
+        assert set(config.parent.iterdir()) == {config, config.with_suffix('.json.lock'), policy_dir}
         assert set(module.iterdir()) == ({rules} if rules.exists() else set())
 
     # Reformatting an opaque array alone may exceed the limit. Disabling
@@ -1225,17 +1289,17 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         config.write_bytes(original_bytes)
         backup = config.with_name('yzconfig.json.oversized' + (f'.{index}' if index else ''))
         if index == 2:
-            hidden_dev = dev.rename(build / 'unavailable-dev')
+            policy_dir.chmod(0o777)
             cli_run(*command, code=1)
             assert backup.samefile(config) and rules.exists()
-            hidden_dev.rename(dev)
+            policy_dir.chmod(0o700)
         result = cli_run(*command)
         assert str(backup) in result.stderr and backup.read_bytes() == original_bytes
         assert not backup.samefile(config)
         assert not rules.exists() and reboot_required.exists()
         assert json.loads(cli_run('config', 'get').stdout) == defaults
         cli_run('policy-boot')
-        assert struct.unpack_from('=II', boot.read_bytes())[1] == 0
+        assert boot_enabled() == 0
         assert len(list(config.parent.glob('yzconfig.json.oversized*'))) == index + 1
         assert not list(config.parent.glob('yzconfig.json.commit*'))
     config.write_bytes(original_bytes)
@@ -1317,6 +1381,13 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),
         '-Wl,--wrap=flock', '-Wl,--wrap=fsync', '-o', str(replay))
     run(str(replay))
+    catalog_binary = build / 'catalog_test'
+    run(compiler, *flags, '-I' + str(build),
+        str(root / 'userspace/zygisk/tests/catalog_test.cpp'),
+        str(root / 'userspace/zygisk/daemon/catalog.cpp'),
+        str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),
+        '-o', str(catalog_binary))
+    run(str(catalog_binary))
     fixture = os.environ.get('YZ_TOMBSTONE_FIXTURE')
     if fixture:
         run(str(replay), fixture)
@@ -1336,3 +1407,502 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
         binary = build / 'load_config_test'
         run(compiler, *flags, '-pthread', str(load_config), str(endpoint), '-o', str(binary))
         run(str(binary))
+    batch_cache = root / 'userspace/zygisk/tests/batch_cache_test.cpp'
+    if batch_cache.is_file():
+        types_begin = daemon.index('struct CachedModuleImage {')
+        types_end = daemon.index('using NativeModule =', types_begin)
+        cache_begin = daemon.index('int stage_file_to_memfd(')
+        cache_end = daemon.index('/* Receive one fd via SCM_RIGHTS. */', cache_begin)
+        (build / 'daemon_cache_slice.inc').write_text(
+            daemon[types_begin:types_end] + '\n' + daemon[cache_begin:cache_end])
+        binary = build / 'batch_cache_test'
+        run(compiler, *flags, '-pthread', '-I' + str(build), str(batch_cache),
+            str(root / 'userspace/zygisk/daemon/catalog.cpp'),
+            str(root / 'userspace/zygisk/daemon/crash_monitor.cpp'),
+            '-o', str(binary))
+        run(str(binary))
+    daemon_src = (root / 'userspace/zygisk/daemon/zygiskd.cpp').read_text()
+    note_start = daemon_src.index('void note_reported_zygote_module(')
+    note_fn = daemon_src[note_start:daemon_src.index('\n}', note_start) + 2]
+    core_src = (root / 'userspace/zygisk/core/src/core.cpp').read_text()
+    prctl_start = core_src.index('bool try_prctl_query_uid_flags(')
+    zd_end = core_src.index('\n}', core_src.index('bool zd_get_flags(', prctl_start)) + 2
+    (build / 'note_reported.inc').write_text(note_fn)
+    (build / 'zd_get_flags.inc').write_text(core_src[prctl_start:zd_end])
+
+    child_fast_path_test = build / 'child_fast_path_test.cpp'
+    child_fast_path_test.write_text(r'''
+#include <algorithm>
+#include <cassert>
+#include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+#include <vector>
+#include "load_config.hpp"
+#include "uapi/yukizygisk.h"
+#include "userspace/zygisk/core/src/log.hpp"
+#include "userspace/zygisk/daemon/zygiskd.hpp"
+#include "userspace/zygisk/endpoint.hpp"
+
+static int g_log_connect_attempts = 0;
+static int g_daemon_connect_attempts = 0;
+static yz_child_snapshot g_fake_snap{};
+static bool g_fake_snap_ok = false;
+static uint32_t g_live_manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
+static bool g_live_manager_known = true;
+static bool g_live_should_umount = false;
+
+namespace yukizygisk::endpoint {
+int connect(Deadline, bool) {
+  ++g_log_connect_attempts;
+  errno = ECONNREFUSED;
+  return -1;
+}
+bool read_snapshot(yz_child_snapshot &snapshot) {
+  if (!g_fake_snap_ok)
+    return false;
+  snapshot = g_fake_snap;
+  return true;
+}
+bool lookup_uid_flags(const yz_child_snapshot &snapshot, uint32_t uid,
+                      uint32_t *out_flags) {
+  if ((snapshot.flags & YZ_SNAP_F_POLICY_COMPLETE) == 0 || uid == 0)
+    return false;
+  *out_flags = (snapshot.flags & YZ_SNAP_F_DEFAULT_UMOUNT) != 0
+                   ? YZ_UID_POLICY_F_SHOULD_UMOUNT
+                   : 0U;
+  return true;
+}
+} // namespace yukizygisk::endpoint
+
+struct FakeCatalog {
+  bool is_frozen = true;
+  bool frozen() const { return is_frozen; }
+};
+struct FakeModule {
+  std::string name;
+};
+static FakeCatalog g_catalog;
+static uint64_t g_fake_cookie = 0xabcULL;
+static uint64_t current_catalog_cookie() { return g_fake_cookie; }
+static std::vector<FakeModule> g_modules{{"m0"}, {"m1"}, {"m2"}};
+static uint32_t g_reported_zygote_generation = 0;
+static uint64_t g_reported_success_mask_low64 = 0;
+static uint64_t g_reported_catalog_cookie = 0;
+#include "note_reported.inc"
+
+using ZdRequest = zygiskd::Request;
+struct ChildDecisionSnapshot {
+  pid_t pid = 0;
+  int uid = -1;
+  bool valid = false;
+  uint32_t process_flags = 0;
+  uint64_t catalog_cookie = 0;
+  uint32_t total_modules = 0;
+  uint64_t suspended_mask_low64 = 0;
+};
+static ChildDecisionSnapshot g_child_decision;
+static yz_config g_yz_config{};
+static int connect_zygiskd() {
+  ++g_daemon_connect_attempts;
+  return -1;
+}
+static bool write_all(int, const void *, size_t) { return false; }
+static bool read_all(int, void *, size_t) { return false; }
+static void zd_load_config() {}
+static bool zd_get_flags_legacy(int, uint32_t *) { return false; }
+static int fake_prctl(int option, ...) {
+  if (static_cast<uint32_t>(option) != YZ_PRCTL_CHILD_OPTION)
+    return -1;
+  va_list ap;
+  va_start(ap, option);
+  const auto lo = static_cast<uint32_t>(va_arg(ap, unsigned long));
+  const auto hi = static_cast<uint32_t>(va_arg(ap, unsigned long));
+  const auto subop_abi = static_cast<uint32_t>(va_arg(ap, unsigned long));
+  const auto uid = static_cast<uint32_t>(va_arg(ap, unsigned long));
+  va_end(ap);
+  const uint64_t cookie = (static_cast<uint64_t>(hi) << 32) | lo;
+  if (cookie != g_fake_snap.prctl_cookie ||
+      (subop_abi >> 16) != YZ_PRCTL_SUBOP_QUERY_UID_FLAGS)
+    return -1;
+  uint32_t flags = g_live_should_umount ? YZ_UID_POLICY_F_SHOULD_UMOUNT : 0U;
+  if (g_live_manager_known) {
+    flags |= YZ_UID_POLICY_F_MANAGER_KNOWN;
+    const uint32_t appid = uid % 100000U;
+    if (g_live_manager_appid != YZ_SNAPSHOT_MANAGER_NONE &&
+        appid >= 10000U && appid <= 19999U && appid == g_live_manager_appid)
+      flags |= YZ_UID_POLICY_F_IS_MANAGER;
+  }
+  return static_cast<int>(YZ_PRCTL_UID_FLAGS_TAG | flags);
+}
+#define prctl fake_prctl
+#include "zd_get_flags.inc"
+#undef prctl
+
+static bool should_skip_finish_batch(
+    const std::vector<zygiskd::ZygoteModuleOutcome> &outcomes, bool restore,
+    uint32_t gen, uint64_t cookie, const yz_child_snapshot &snap) {
+  if (restore || gen == 0 || cookie == 0)
+    return false;
+  if ((snap.flags & YZ_SNAP_F_VALID) == 0 || snap.catalog_cookie != cookie ||
+      snap.reported_zygote_generation != gen)
+    return false;
+  return std::all_of(
+      outcomes.begin(), outcomes.end(),
+      [&snap](const zygiskd::ZygoteModuleOutcome &item) {
+        return item.state == YZ_RUNTIME_STATE_INJECTED && item.id < 64 &&
+               ((snap.reported_success_mask_low64 >> item.id) & 1ULL) != 0;
+      });
+}
+
+int main() {
+  errno = EINVAL;
+  yz_log_set_child_mode(false, false);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Info), "parent info %d", 1);
+  assert(g_log_connect_attempts == 1);
+  assert(errno == EINVAL);
+
+  yz_log_set_child_mode(true, false);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Debug), "child dbg %d", 2);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Info), "child info %d", 3);
+  assert(g_log_connect_attempts == 1);
+  assert(errno == EINVAL);
+
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Warning), "child warn %d", 4);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Error), "child err %d", 5);
+  assert(g_log_connect_attempts == 3);
+
+  yz_log_set_child_mode(true, true);
+  yz_log(static_cast<uint8_t>(zygiskd::LogLevel::Info), "child debug on %d", 6);
+  assert(g_log_connect_attempts == 4);
+
+  yz_child_snapshot snap{};
+  snap.flags = YZ_SNAP_F_VALID;
+  snap.catalog_cookie = 0xabcULL;
+  snap.reported_zygote_generation = 9;
+  snap.reported_success_mask_low64 = (1ULL << 0) | (1ULL << 2);
+  std::vector<zygiskd::ZygoteModuleOutcome> outcomes{
+      {0, YZ_RUNTIME_STATE_INJECTED, {}, "m0"},
+      {2, YZ_RUNTIME_STATE_INJECTED, {}, "m2"},
+  };
+  assert(should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+  assert(!should_skip_finish_batch(outcomes, true, 9, 0xabcULL, snap));
+  assert(!should_skip_finish_batch(outcomes, false, 8, 0xabcULL, snap));
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xdefULL, snap));
+  outcomes[1].state = YZ_RUNTIME_STATE_FAILED;
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+  outcomes[1].state = YZ_RUNTIME_STATE_SAFEMODE;
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+  outcomes[1] = {1, YZ_RUNTIME_STATE_INJECTED, {}, "m1"};
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+  outcomes[1] = {64, YZ_RUNTIME_STATE_INJECTED, {}, "m64"};
+  assert(!should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
+
+  // Daemon hot-restart while Zygote stays alive (g_reported_zygote_generation == 0).
+  g_reported_zygote_generation = 0;
+  g_reported_success_mask_low64 = 0;
+  g_reported_catalog_cookie = 0xabcULL;
+  note_reported_zygote_module(17, "m0", YZ_RUNTIME_STATE_INJECTED);
+  note_reported_zygote_module(17, "m2", YZ_RUNTIME_STATE_INJECTED);
+  assert(g_reported_zygote_generation == 17);
+  assert(g_reported_success_mask_low64 == ((1ULL << 0) | (1ULL << 2)));
+  note_reported_zygote_module(18, "m1", YZ_RUNTIME_STATE_INJECTED);
+  assert(g_reported_zygote_generation == 18);
+  assert(g_reported_success_mask_low64 == (1ULL << 1));
+
+  // Live KernelSU manager resolution via prctl with zero daemon wakeups,
+  // including early boot (snap.manager_appid == NONE, denylist_mode == 0)
+  // and post-boot manager switch (snap.manager_appid == 10420 -> live 10421).
+  g_fake_snap = {};
+  g_fake_snap.version = YZ_CHILD_SNAPSHOT_VERSION;
+  g_fake_snap.size = sizeof(g_fake_snap);
+  g_fake_snap.flags = YZ_SNAP_F_VALID;
+  g_fake_snap.manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
+  g_fake_snap.prctl_cookie = 0x123456789abcdef0ULL;
+  yz_config snap_cfg = yukizygisk::config::defaults;
+  snap_cfg.denylist_mode = 0;
+  memcpy(&g_fake_snap.yz_config_raw, &snap_cfg, sizeof(snap_cfg));
+  g_fake_snap_ok = true;
+  g_live_manager_known = true;
+  g_live_manager_appid = 10420;
+  g_live_should_umount = true;
+  uint32_t out_flags = 0;
+  assert(zd_get_flags(10420, &out_flags) &&
+         out_flags == zygiskd::kProcessIsManager);
+  assert(zd_get_flags(110420, &out_flags) &&
+         out_flags == zygiskd::kProcessIsManager);
+  assert(zd_get_flags(10421, &out_flags) && out_flags == 0);
+  // Stale snapshot manager_appid must not override live kernel manager change.
+  g_fake_snap.manager_appid = 10420;
+  snap_cfg.denylist_mode = 2;
+  memcpy(&g_fake_snap.yz_config_raw, &snap_cfg, sizeof(snap_cfg));
+  g_live_manager_appid = 10421;
+  g_live_should_umount = false;
+  assert(zd_get_flags(10420, &out_flags) && out_flags == 0);
+  assert(zd_get_flags(10421, &out_flags) &&
+         out_flags == zygiskd::kProcessIsManager);
+  assert(g_daemon_connect_attempts == 0);
+
+  puts("PASS: child log suppression and batch dedup fast path");
+  return 0;
+}
+''')
+    child_fast_path_bin = build / 'child_fast_path_test'
+    run(compiler, *flags, '-I' + str(build),
+        '-I' + str(root / 'userspace/zygisk/core/src'),
+        '-DYUKIZYGISK_RUNTIME_LOG=1', '-DYUKIZYGISK_LOG_SOURCE=1',
+        str(child_fast_path_test),
+        str(root / 'userspace/zygisk/core/src/runtime_log.cpp'),
+        '-o', str(child_fast_path_bin))
+    run(str(child_fast_path_bin))
+
+    linker_src = (root / 'userspace/zygisk/core/src/linker_runtime.cpp').read_text()
+    assert 'pthread_key_create' not in linker_src and 'pthread_key_delete' not in linker_src
+    err_begin = linker_src.index('struct ErrorState {')
+    err_end = linker_src.index('\n// The wrappers and the explicit Bionic caller anchor', err_begin)
+    hook_src = (root / 'userspace/zygisk/core/src/hook.cpp').read_text()
+    drop_begin = hook_src.index('void yz_mark_runtime_header_touched() noexcept')
+    drop_end = hook_src.index('\n/* Install the early strdup and fork hooks. */', drop_begin)
+    (build / 'p1_linker_error_slice.inc').write_text(linker_src[err_begin:err_end])
+    (build / 'p1_runtime_drop_slice.inc').write_text(hook_src[drop_begin:drop_end])
+
+    p1_test = build / 'p1_runtime_hygiene_test.cpp'
+    p1_test.write_text(r'''
+#include <atomic>
+#include <cassert>
+#include <cerrno>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+#include <link.h>
+#include <mutex>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+static std::atomic<bool> g_watch_keys{false};
+static std::atomic<int> g_host_key_create_calls{0};
+static std::atomic<int> g_host_key_delete_calls{0};
+extern "C" int __real_pthread_key_create(pthread_key_t *, void (*)(void *));
+extern "C" int __real_pthread_key_delete(pthread_key_t);
+extern "C" int __wrap_pthread_key_create(pthread_key_t *key,
+                                         void (*destroy)(void *)) {
+  if (g_watch_keys.load(std::memory_order_acquire))
+    g_host_key_create_calls.fetch_add(1, std::memory_order_acq_rel);
+  return __real_pthread_key_create(key, destroy);
+}
+extern "C" int __wrap_pthread_key_delete(pthread_key_t key) {
+  if (g_watch_keys.load(std::memory_order_acquire))
+    g_host_key_delete_calls.fetch_add(1, std::memory_order_acq_rel);
+  return __real_pthread_key_delete(key);
+}
+
+static uintptr_t g_spy_addr = 0;
+static size_t g_spy_size = 0;
+static std::atomic<int> g_spy_madvise_drops{0};
+extern "C" int __real_madvise(void *addr, size_t len, int advice);
+extern "C" int __wrap_madvise(void *addr, size_t len, int advice) {
+  if (g_spy_addr != 0 &&
+      reinterpret_cast<uintptr_t>(addr) == g_spy_addr &&
+      len == g_spy_size && advice == MADV_DONTNEED) {
+    g_spy_madvise_drops.fetch_add(1, std::memory_order_acq_rel);
+    return 0;
+  }
+  return __real_madvise(addr, len, advice);
+}
+
+namespace {
+#include "p1_linker_error_slice.inc"
+
+void test_init_error_table() {
+  assert(pthread_mutex_lock(&error_mutex) == 0);
+  for (auto &slot : error_slots)
+    slot = {};
+  error_clock = 0;
+  error_table_ready = true;
+  pthread_mutex_unlock(&error_mutex);
+}
+
+void test_shutdown_error_table() {
+  assert(pthread_mutex_lock(&error_mutex) == 0);
+  for (auto &slot : error_slots)
+    slot = {};
+  error_clock = 0;
+  error_table_ready = false;
+  pthread_mutex_unlock(&error_mutex);
+}
+
+void test_after_fork_child_local() {
+  error_mutex = PTHREAD_MUTEX_INITIALIZER;
+  for (auto &slot : error_slots)
+    slot = {};
+  error_clock = 0;
+}
+
+struct RuntimeHeaderRange {
+  uintptr_t start = 0;
+  size_t size = 0;
+};
+int find_runtime_header(dl_phdr_info *, size_t, void *) { return 0; }
+int core_system_iterate_phdr(int (*)(dl_phdr_info *, size_t, void *), void *data) {
+  auto *range = static_cast<RuntimeHeaderRange *>(data);
+  range->start = g_spy_addr;
+  range->size = g_spy_size;
+  return 1;
+}
+std::atomic<bool> g_child_runtime_header_touched{false};
+} // namespace
+
+#include "p1_runtime_drop_slice.inc"
+
+int main() {
+  g_watch_keys.store(true, std::memory_order_release);
+  test_init_error_table();
+
+  // 1. Read-only lookup does not allocate a slot until save_error/ScopedErrorSlot.
+  assert(thread_error(false) == nullptr);
+  save_error("main failure");
+  ErrorState *main_err = thread_error(false);
+  assert(main_err != nullptr && main_err->pending &&
+         strcmp(main_err->message, "main failure") == 0);
+  main_err->pending = false;
+
+  // 2. Concurrent thread isolation & dead-thread reclaim (> kErrorSlotCount).
+  for (int wave = 0; wave < 45; ++wave) {
+    std::thread worker([wave]() {
+      ScopedErrorSlot scoped;
+      assert(scoped.state() != nullptr);
+      scoped.state()->premap_resident_only = true;
+      char buf[64];
+      snprintf(buf, sizeof(buf), "worker-%d", wave);
+      save_error(buf);
+      ErrorState *mine = thread_error(false);
+      assert(mine == scoped.state() && mine->pending &&
+             mine->premap_resident_only && strcmp(mine->message, buf) == 0);
+      mine->premap_resident_only = false;
+      mine->pending = false;
+    });
+    worker.join();
+  }
+  // Verify exited-thread slots reclaim and filling all 32 slots with pinned
+  // threads prevents eviction.
+  test_shutdown_error_table();
+  test_init_error_table();
+  {
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t ready = 0;
+    bool release = false;
+    std::vector<std::thread> pinned_threads;
+    pinned_threads.reserve(kErrorSlotCount);
+    for (size_t i = 0; i < kErrorSlotCount; ++i) {
+      pinned_threads.emplace_back([&]() {
+        ScopedErrorSlot scoped;
+        assert(scoped.state() != nullptr);
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          ++ready;
+          cv.notify_all();
+          cv.wait(lock, [&]() { return release; });
+        }
+      });
+    }
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [&]() { return ready == kErrorSlotCount; });
+    }
+    // 33rd concurrent thread must NOT evict any pinned slot.
+    std::thread extra([&]() {
+      ScopedErrorSlot rejected;
+      assert(rejected.state() == nullptr);
+    });
+    extra.join();
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      release = true;
+      cv.notify_all();
+    }
+    for (auto &t : pinned_threads)
+      t.join();
+  }
+  for (int i = 0; i < 40; ++i) {
+    std::thread reuse([i]() {
+      ScopedErrorSlot scoped;
+      assert(scoped.state() != nullptr);
+      char msg[32];
+      snprintf(msg, sizeof(msg), "reused-%d", i);
+      save_error(msg);
+      assert(strcmp(thread_error(false)->message, msg) == 0);
+    });
+    reuse.join();
+  }
+
+  // 3. Post-fork child resets error_mutex & parent slots cleanly.
+  save_error("parent-before-fork");
+  {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      test_after_fork_child_local();
+      assert(thread_error(false) == nullptr);
+      save_error("child-only");
+      assert(strcmp(thread_error(false)->message, "child-only") == 0);
+      _exit(0);
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+  test_shutdown_error_table();
+  assert(g_host_key_create_calls.load(std::memory_order_acquire) == 0);
+  assert(g_host_key_delete_calls.load(std::memory_order_acquire) == 0);
+
+  // 4. P1b: yz_drop_runtime_header_pages gated on demand + cleared on fork.
+  g_spy_addr = 0x7000000000ULL;
+  g_spy_size = 0x10000;
+  g_child_runtime_header_touched.store(false, std::memory_order_release);
+  yz_drop_runtime_header_pages();
+  assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 0);
+
+  yz_mark_runtime_header_touched();
+  yz_drop_runtime_header_pages();
+  assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 1);
+  yz_drop_runtime_header_pages();
+  assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 1);
+
+  yz_mark_runtime_header_touched();
+  {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      g_spy_madvise_drops.store(0, std::memory_order_release);
+      // Matches hook.cpp child fork reset before child dispatch.
+      g_child_runtime_header_touched.store(false, std::memory_order_release);
+      yz_drop_runtime_header_pages();
+      assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 0);
+      yz_mark_runtime_header_touched();
+      yz_drop_runtime_header_pages();
+      assert(g_spy_madvise_drops.load(std::memory_order_acquire) == 1);
+      _exit(0);
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+
+  puts("PASS: p1_runtime_hygiene (0 host pthread_key + pinned ErrorSlot + on-demand header drop)");
+  return 0;
+}
+''')
+    p1_bin = build / 'p1_runtime_hygiene_test'
+    run(compiler, *flags, '-pthread', '-I' + str(build),
+        '-Wl,--wrap=pthread_key_create', '-Wl,--wrap=pthread_key_delete',
+        '-Wl,--wrap=madvise', str(p1_test), '-o', str(p1_bin))
+    run(str(p1_bin))

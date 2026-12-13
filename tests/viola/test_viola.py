@@ -110,9 +110,9 @@ class ViolaTests(unittest.TestCase):
         cls.gpg = shutil.which("gpg")
         if not cls.gpg:
             raise RuntimeError("GPG is required for real detached signature fixtures")
-        cls.command("--quick-generate-key", "Viola disposable test <test@example.invalid>", "ed25519", "cert", "1d")
+        cls.command("--quick-generate-key", "Viola disposable test <test@example.invalid>", "nistp521", "cert", "1d")
         cls.primary = cls.fingerprints()[0]
-        cls.command("--quick-add-key", cls.primary, "ed25519", "sign", "1d")
+        cls.command("--quick-add-key", cls.primary, "nistp521/sign", "sign", "1d")
         cls.signer = cls.fingerprints()[1]
         cls.public = cls.command("--export", cls.primary)
         cls.context_dir = cls.base / "context"
@@ -145,15 +145,15 @@ class ViolaTests(unittest.TestCase):
         (cls.module / "viola.manifest").write_bytes(cls.manifest)
         (cls.module / "viola.sig").write_bytes(cls.signature)
         shared = ROOT / "shared/viola"
+        libecc_c = str(shared / "viola_libecc.c")
         cls.library_path = cls.base / "libviola-test.so"
         cc = os.environ.get("CC", "cc")
-        flags = ["-DVIOLA_NO_ARGON2"]
+        flags = ["-I" + str(shared / "vendor/libecc/include")]
         if SANITIZERS:
             flags += ["-fsanitize=" + SANITIZERS, "-fno-omit-frame-pointer", "-g"]
         subprocess.run([cc, *flags, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
             "-I" + str(shared), "-I" + str(cls.context_dir), str(shared / "viola.c"),
-            str(shared / "vendor/monocypher.c"), str(shared / "vendor/monocypher-ed25519.c"),
-            "-o", str(cls.library_path)], check=True)
+            libecc_c, "-o", str(cls.library_path)], check=True)
         cls.lib = C.CDLL(str(cls.library_path))
         cls.lib.viola_manifest_verify.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.POINTER(View)]
         cls.lib.viola_manifest_verify.restype = C.c_int
@@ -162,8 +162,7 @@ class ViolaTests(unittest.TestCase):
         cls.host_verifier = cls.base / "viola-host"
         subprocess.run([cc, *flags, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-I" + str(shared), "-I" + str(cls.context_dir), str(ROOT / "userspace/viola/host_verify.c"),
-            str(shared / "viola.c"), str(shared / "vendor/monocypher.c"),
-            str(shared / "vendor/monocypher-ed25519.c"), "-o", str(cls.host_verifier)], check=True)
+            str(shared / "viola.c"), libecc_c, "-o", str(cls.host_verifier)], check=True)
         cls.launcher_verifier = cls.base / "viola-launcher-verify"
         cxx = os.environ.get("CXX", "c++")
         loader_dir = ROOT / "userspace/viola"
@@ -185,39 +184,34 @@ class ViolaTests(unittest.TestCase):
         subprocess.run([cxx, *flags, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
             "-I" + str(ROOT), "-c", str(ROOT / "userspace/zygisk/endpoint.cpp"),
             "-o", str(endpoint_object)], check=True)
-        loader_links = [*loader_objects, str(recovery_object), str(endpoint_object), "-lstdc++"]
+        loader_links = [*loader_objects, str(recovery_object), str(endpoint_object), "-lz", "-lstdc++"]
         cls.loader_fixture = cls.base / "viola-module-loader"
         subprocess.run([cxx, *flags, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
             "-I" + str(ROOT), str(ROOT / "tests/viola/module_loader.cpp"),
             *loader_links, "-Wl,--wrap=open", "-o", str(cls.loader_fixture)], check=True)
         subprocess.run([cc, *flags, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-I" + str(ROOT), "-I" + str(shared), "-I" + str(cls.context_dir),
-            str(ROOT / "userspace/viola/main.c"), str(shared / "viola.c"),
-            str(shared / "vendor/monocypher.c"), str(shared / "vendor/monocypher-ed25519.c"),
+            str(ROOT / "userspace/viola/main.c"), str(shared / "viola.c"), libecc_c,
             *loader_links, "-o", str(cls.launcher_verifier)], check=True)
         cls.recovery_fixture = cls.base / "viola-recovery"
         subprocess.run([cc, *flags, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-I" + str(ROOT), "-I" + str(shared), "-I" + str(cls.context_dir),
-            str(ROOT / "tests/viola/recovery.c"), str(shared / "viola.c"),
-            str(shared / "vendor/monocypher.c"), str(shared / "vendor/monocypher-ed25519.c"),
+            str(ROOT / "tests/viola/recovery.c"), str(shared / "viola.c"), libecc_c,
             *loader_links, "-o", str(cls.recovery_fixture)], check=True)
         cls.kernel_fixture = cls.base / "viola-load-kernel"
         subprocess.run([cc, *flags, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-I" + str(ROOT), "-I" + str(shared), "-I" + str(cls.context_dir),
-            str(ROOT / "tests/viola/load_kernel.c"), str(shared / "viola.c"),
-            str(shared / "vendor/monocypher.c"), str(shared / "vendor/monocypher-ed25519.c"),
+            str(ROOT / "tests/viola/load_kernel.c"), str(shared / "viola.c"), libecc_c,
             *loader_links, "-o", str(cls.kernel_fixture)], check=True)
         cls.exec_fixture = cls.base / "viola-exec-daemon"
         subprocess.run([cc, *flags, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-I" + str(ROOT), "-I" + str(shared), "-I" + str(cls.context_dir),
-            str(ROOT / "tests/viola/exec_daemon.c"), str(shared / "viola.c"),
-            str(shared / "vendor/monocypher.c"), str(shared / "vendor/monocypher-ed25519.c"),
+            str(ROOT / "tests/viola/exec_daemon.c"), str(shared / "viola.c"), libecc_c,
             *loader_links, "-o", str(cls.exec_fixture)], check=True)
         cls.deploy_fixture = cls.base / "viola-deploy-cores"
         subprocess.run([cc, *flags, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-I" + str(ROOT), "-I" + str(shared), "-I" + str(cls.context_dir),
-            str(ROOT / "tests/viola/deploy_cores.c"), str(shared / "viola.c"),
-            str(shared / "vendor/monocypher.c"), str(shared / "vendor/monocypher-ed25519.c"),
+            str(ROOT / "tests/viola/deploy_cores.c"), str(shared / "viola.c"), libecc_c,
             *loader_links, "-o", str(cls.deploy_fixture)], check=True)
         auth = (ROOT / "kernel/core/auth.c").read_text()
         enum_start = auth.index("enum yz_auth_startup_state {")
@@ -296,6 +290,90 @@ class ViolaTests(unittest.TestCase):
                 self.assertEqual(calls, 0)
         finally:
             path.write_bytes(original)
+
+    def test_kernel_config_guard_rejects_symbol_hiding_and_warns_on_susfs(self):
+        import errno
+        import gzip
+        subprocess.run([str(self.kernel_fixture), "--self-test-guard"], check=True, timeout=3)
+        with tempfile.TemporaryDirectory(dir=self.base) as temporary:
+            root = Path(temporary)
+            hide_cfg = root / "hide.gz"
+            hide_cfg.write_bytes(gzip.compress(
+                b"CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\nCONFIG_KSU_SUSFS_SUS_PATH=y\n"
+                b"CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y\n"))
+            rejected = subprocess.run([str(self.kernel_fixture), str(self.module), "0", str(hide_cfg)],
+                                      capture_output=True, text=True, check=True, timeout=3)
+            self.assertEqual(tuple(map(int, rejected.stdout.split())), (-errno.EBUSY, 0))
+            self.assertIn("refusing initialization", rejected.stderr)
+            self.assertIn("CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y", rejected.stderr)
+            self.assertNotIn("continuing initialization", rejected.stderr)
+
+            warn_cfg = root / "warn.gz"
+            warn_cfg.write_bytes(gzip.compress(
+                b"CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\n"
+                b"# CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set\n"))
+            warned = subprocess.run([str(self.kernel_fixture), str(self.module), "0", str(warn_cfg)],
+                                    capture_output=True, text=True, check=True, timeout=3)
+            self.assertEqual(tuple(map(int, warned.stdout.split())), (0, 1))
+            self.assertIn("CONFIG_KSU_SUSFS=y", warned.stderr)
+            self.assertIn("continuing initialization", warned.stderr)
+            self.assertNotIn("refusing initialization", warned.stderr)
+
+            clean_cfg = root / "clean.gz"
+            clean_cfg.write_bytes(gzip.compress(
+                b"# CONFIG_KSU_SUSFS=y\nCONFIG_KSU_SUSFS=n\n"
+                b"OTHER_CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y\n"))
+            clean = subprocess.run([str(self.kernel_fixture), str(self.module), "0", str(clean_cfg)],
+                                   capture_output=True, text=True, check=True, timeout=3)
+            self.assertEqual(tuple(map(int, clean.stdout.split())), (0, 1))
+            self.assertEqual(clean.stderr, "")
+
+            exact_2m = root / "exact-2m.gz"
+            tail = b"\nCONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y\n"
+            exact_2m.write_bytes(gzip.compress(b"#" * (2 * 1024 * 1024 - len(tail)) + tail))
+            exact_res = subprocess.run([str(self.kernel_fixture), str(self.module), "0", str(exact_2m)],
+                                       capture_output=True, text=True, check=True, timeout=3)
+            self.assertEqual(tuple(map(int, exact_res.stdout.split())), (-errno.EBUSY, 0))
+
+            over_2m = root / "over-2m.gz"
+            over_2m.write_bytes(gzip.compress(b"#" * (2 * 1024 * 1024) + b"\n"))
+            over_res = subprocess.run([str(self.kernel_fixture), str(self.module), "0", str(over_2m)],
+                                      capture_output=True, text=True, check=True, timeout=3)
+            self.assertEqual(tuple(map(int, over_res.stdout.split())), (0, 1))
+            self.assertIn("running kernel config unavailable", over_res.stderr)
+
+            corrupt_cfg = root / "corrupt.gz"
+            corrupt_cfg.write_bytes(b"not a gzip stream")
+            nul_cfg = root / "nul.gz"
+            nul_cfg.write_bytes(gzip.compress(b"CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y\0\n"))
+            fifo_cfg = root / "fifo.gz"
+            os.mkfifo(fifo_cfg)
+            for fallback in (root / "missing.gz", corrupt_cfg, nul_cfg, fifo_cfg):
+                with self.subTest(fallback=fallback.name):
+                    allowed = subprocess.run([str(self.kernel_fixture), str(self.module), "0", str(fallback)],
+                                             capture_output=True, text=True, check=True, timeout=3)
+                    self.assertEqual(tuple(map(int, allowed.stdout.split())), (0, 1))
+                    self.assertIn("running kernel config unavailable", allowed.stderr)
+
+            lkm_busy_env = {**os.environ, "VIOLA_FIXTURE_INIT_ERRNO": str(errno.EBUSY)}
+            lkm_busy = subprocess.run(
+                [str(self.kernel_fixture), str(self.module), "0", str(root / "missing.gz")],
+                env=lkm_busy_env, capture_output=True, text=True, check=True, timeout=3)
+            self.assertEqual(tuple(map(int, lkm_busy.stdout.split())), (-errno.EBUSY, 1))
+            self.assertIn("running kernel config unavailable", lkm_busy.stderr)
+            self.assertIn("kernel module refused initialization", lkm_busy.stderr)
+
+            launch_hide = subprocess.run(
+                [str(self.kernel_fixture), "--launch-config", str(self.module), str(hide_cfg)],
+                capture_output=True, text=True, check=True, timeout=5)
+            self.assertEqual(int(launch_hide.stdout.strip()), -errno.EBUSY)
+            self.assertIn("refusing initialization", launch_hide.stderr)
+
+            launch_lkm_busy = subprocess.run(
+                [str(self.kernel_fixture), "--launch-config", str(self.module), str(root / "missing.gz")],
+                env=lkm_busy_env, capture_output=True, text=True, check=True, timeout=5)
+            self.assertEqual(int(launch_lkm_busy.stdout.strip()), -errno.EBUSY)
+            self.assertIn("kernel module refused initialization", launch_lkm_busy.stderr)
 
     @classmethod
     def cleanup_keys(cls):
@@ -382,16 +460,60 @@ class ViolaTests(unittest.TestCase):
         self.assertEqual(self.verify(bytes(data), self.sign(bytes(data))), 2)
 
     def test_sha256_signature_is_outside_runtime_profile(self):
-        self.assertEqual(self.verify(sig=self.sign(self.manifest, "SHA256")), 3)
+        _, body = next(V.packets(self.signature))
+        mutated = bytearray(body)
+        mutated[3] = 8  # OpenPGP SHA-256 hash ID (forbidden by RFC 6637 & Viola P-521 profile)
+        hlen = int.from_bytes(mutated[4:6], "big")
+        end = 6 + hlen
+        ulen = int.from_bytes(mutated[end:end + 2], "big")
+        prefix_off = end + 2 + ulen
+        digest = hashlib.sha256(self.manifest + bytes(mutated[:end]) + b"\x04\xff" + end.to_bytes(4, "big")).digest()
+        mutated[prefix_off:prefix_off + 2] = digest[:2]
+        with self.assertRaisesRegex(ValueError, "SHA512"):
+            V.signature(bytes(mutated))
+        self.assertEqual(self.verify(sig=pgp_packet(2, bytes(mutated))), 3)
 
     def test_another_real_signing_key_is_not_authorized(self):
-        self.command("--quick-add-key", self.primary, "ed25519", "sign", "1d")
+        self.command("--quick-add-key", self.primary, "nistp521/sign", "sign", "1d")
         other = self.fingerprints()[-1]
         path, sig = self.base / "other-message", self.base / "other-signature"
         path.write_bytes(self.manifest)
         self.command("--local-user", other + "!", "--digest-algo", "SHA512",
                      "--output", str(sig), "--detach-sign", str(path))
         self.assertEqual(self.verify(sig=sig.read_bytes()), 3)
+
+    def test_non_p521_certificates_and_signatures_are_rejected(self):
+        for curve in ("ed25519", "nistp256"):
+            with self.subTest(curve=curve), tempfile.TemporaryDirectory(dir=self.base) as tmp:
+                home = Path(tmp) / "gnupg"
+                home.mkdir(mode=0o700)
+                def run_gpg(*extra):
+                    result = subprocess.run([self.gpg, "--no-options", "--homedir", str(home),
+                        "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "", *extra],
+                        capture_output=True)
+                    if result.returncode:
+                        raise RuntimeError(result.stderr.decode(errors="replace"))
+                    return result.stdout
+                try:
+                    run_gpg("--quick-generate-key", f"Viola {curve} <test@example.invalid>", curve, "cert", "1d")
+                    fprs = [line.split(":")[9] for line in run_gpg("--with-colons", "--list-keys").decode().splitlines()
+                            if line.startswith("fpr:")]
+                    primary = fprs[0]
+                    sub_algo = f"{curve}/sign" if curve.startswith("nistp") else curve
+                    run_gpg("--quick-add-key", primary, sub_algo, "sign", "1d")
+                    signer = [line.split(":")[9] for line in run_gpg("--with-colons", "--list-keys").decode().splitlines()
+                              if line.startswith("fpr:")][-1]
+                    cert = run_gpg("--export", primary)
+                    with self.assertRaisesRegex(ValueError, "NIST P-521"):
+                        V.validate_certificate(cert, signer, "dev")
+                    msg_path = Path(tmp) / "message.bin"
+                    sig_path = Path(tmp) / "message.sig"
+                    msg_path.write_bytes(self.manifest)
+                    run_gpg("--local-user", signer + "!", "--digest-algo", "SHA512",
+                            "--output", str(sig_path), "--detach-sign", str(msg_path))
+                    self.assertEqual(self.verify(sig=sig_path.read_bytes()), 3)
+                finally:
+                    subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"], capture_output=True)
 
     def test_short_mpi_from_real_gpg_output(self):
         data = bytearray(self.manifest)
@@ -400,7 +522,7 @@ class ViolaTests(unittest.TestCase):
             sig = self.sign(bytes(data))
             _, body = next(V.packets(sig))
             raw = V.signature(body)["raw"]
-            if raw[0] == 0 or raw[32] == 0:
+            if raw[0] == 0 or raw[66] == 0:
                 self.assertEqual(self.verify(bytes(data), sig), 0)
                 return
         self.fail("GPG did not produce a short-MPI fixture within the bounded search")

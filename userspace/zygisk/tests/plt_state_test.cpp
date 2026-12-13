@@ -71,6 +71,7 @@ std::vector<Module> g_modules;
 Module *g_cur = nullptr;
 std::atomic<pid_t> g_plt_callback_tid{0};
 bool zygisk_original_output_allowed(void **) { return true; }
+void yz_mark_runtime_header_touched() noexcept {}
 #define LOGI(...) ((void)0)
 #define LOGE(...) ((void)0)
 #include "module_plt_methods.inc"
@@ -187,6 +188,7 @@ int main(int argc, char **argv) {
   {
     auto custom = fixture.image();
     custom.image.instance_token = 71;
+    ScopedCustomDynamicView custom_dynamic(custom.image);
     yukiplt::MapsCache cache;
     CHECK(cache.capture().ok());
     void *originals[2]{};

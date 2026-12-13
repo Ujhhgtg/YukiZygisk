@@ -14,19 +14,27 @@ def native_source(core):
 
 def build_archive(root, build, compiler, flags, export_lifecycle=False):
     core = root / 'userspace/zygisk/core/src'
-    vendor = root / 'userspace/zygisk/third_party/yukiplt'
+    connector = root / 'userspace/zygisk/third_party/yukiconnector'
+    vendor = connector / 'third_party/yukiplt'
     adapter = (core / 'linker_runtime.cpp').read_text()
     (build / 'plt_batch.inc').write_text(
         adapter[adapter.index('yukiplt::HookResult hook_batch('):
                 adapter.rindex('} // namespace yukizygisk::linker')])
     common = [*compiler, '-std=c++17', '-O1', '-g', '-fPIC', '-fexceptions',
-              '-pthread', '-DYUKIPLT_STATIC=1', *flags,
-              '-I' + str(core), '-I' + str(build), '-I' + str(vendor / 'include'),
-              '-I' + str(vendor.parent / 'yukilinker/include')]
-    sources = [*sorted((vendor / 'src').glob('*.cpp')), core / 'plt_lifecycle.cpp',
+              '-pthread', '-DYUKICONNECTOR_STATIC=1', '-DYUKICONNECTOR_HAS_LINKER=0',
+              '-DYUKICONNECTOR_HAS_PLT=1', '-DYUKICONNECTOR_HAS_IHOOK=0',
+              '-DYUKICONNECTOR_ENABLE_RAW_ATFORK=0', '-DYUKIPLT_STATIC=1', *flags,
+              '-I' + str(core), '-I' + str(build), '-I' + str(connector / 'include'),
+              '-I' + str(connector / 'src'), '-I' + str(vendor / 'include'),
+              '-I' + str(connector / 'third_party/yukiihook/include'),
+              '-I' + str(connector / 'third_party/yukilinker/include')]
+    connector_sources = sorted((connector / 'src').glob('*.cpp'))
+    sources = [*sorted((vendor / 'src').glob('*.cpp')), *connector_sources,
+               core / 'connector_runtime.cpp', core / 'plt_lifecycle.cpp',
                core / 'process_maps.cpp', core / 'core_bindings.cpp',
                root / 'userspace/zygisk/tests/linker_runtime_stub.cpp']
-    objects = [build / (source.stem + '.o') for source in sources]
+    objects = [build / (('yc_' if source.parent == connector / 'src' else '') + source.stem + '.o')
+               for source in sources]
     def compile_one(pair):
         source, output = pair
         definitions = ['-DYUKILINKER_BOOTSTRAP=1'] if source.name == 'core_bindings.cpp' else []
@@ -40,7 +48,7 @@ def build_archive(root, build, compiler, flags, export_lifecycle=False):
 
 def build_backend(root, build, compiler, flags):
     common, objects = build_archive(root, build, compiler, flags, export_lifecycle=True)
-    source = """#include <yukiplt.hpp>
+    source = """#include <yukiconnector.hpp>
 #include <algorithm>
 #include <memory>
 #include "plt_lifecycle.hpp"
@@ -118,6 +126,58 @@ int main(int n, char **v) {
                     tests / 'plt_state_test.cpp', build / 'entry.cpp', *objects, *links,
                     '-Wl,-Bsymbolic-functions', '-ldl', '-o', library], check=True)
     subprocess.run([*runner, build / 'driver', library, build / 'libplt_target.so'], check=True, timeout=60)
+    if not runner:
+        connector = root / 'userspace/zygisk/third_party/yukiconnector'
+        relro_flags = [f for f in flags if not f.startswith('-fsanitize')]
+        relro_base = [*compiler, '-std=c++17', '-O1', '-g', '-fPIC', *relro_flags]
+        subprocess.run([*relro_base, '-shared', tests / 'plt_provider.cpp',
+                        '-Wl,-z,relro', '-Wl,-z,now',
+                        '-o', build / 'librelro_cow_provider.so'], check=True)
+        subprocess.run([*relro_base, '-shared', tests / 'plt_target.cpp',
+                        '-L' + str(build), '-Wl,-rpath,$ORIGIN',
+                        '-Wl,-z,relro', '-Wl,-z,now',
+                        '-lrelro_cow_provider',
+                        '-o', build / 'librelro_cow_fixture.so'], check=True)
+        for dso in ('librelro_cow_provider.so', 'librelro_cow_fixture.so'):
+            fd = os.open(build / dso, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        plt_objects = [build / (source.stem + '.o')
+                       for source in sorted((connector / 'third_party/yukiplt/src').glob('*.cpp'))]
+        plt_objects.append(build / 'process_maps.o')
+        ihook = connector / 'third_party/yukiihook'
+        ihook_defs = [
+            '-DYUKIIHOOK_STATIC=1', '-DYUKIIHOOK_BUILDING=1', '-DYUKIIHOOK_PROFILE_LITE=1',
+            '-DYUKIIHOOK_ENABLE_SYMBOL_HOOK=0', '-DYUKIIHOOK_ENABLE_DEBUGDATA_XZ=0',
+            '-DYUKIIHOOK_ENABLE_BACKTRACER=0', '-DYUKIIHOOK_ENABLE_PATTERN_SCAN=0',
+            '-DYUKIIHOOK_ENABLE_LISTENER=0', '-DYUKIIHOOK_ENABLE_INSTRUMENT=0',
+            '-DYUKIIHOOK_ENABLE_SLOT_INTERCEPTOR=0', '-DYUKIIHOOK_ENABLE_TRAP_FALLBACK=0',
+            '-DYUKIIHOOK_ENABLE_SVE_PRESERVE=0', '-DYUKIIHOOK_ENABLE_RECORDER=0',
+            '-DYUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND=0', '-DYUKIIHOOK_ENABLE_SIG_GUARD=0',
+            '-DYUKIIHOOK_ENABLE_PTHREAD_TSD=0', '-DYUKIIHOOK_ENABLE_RAW_ATFORK=0',
+            '-DYUKIIHOOK_ENABLE_VMA_NAMING=0',
+        ]
+        ihook_sources = [s for s in sorted((ihook / 'src').rglob('*.cpp'))
+                         if s.parent.name != 'symbol']
+        ihook_objects = [build / ('yh_' + s.stem + '.o') for s in ihook_sources]
+        ihook_cmd = [*compiler, '-std=c++17', '-O1', '-g', '-fPIC', '-fno-exceptions',
+                     '-fno-rtti', '-pthread', *relro_flags, *ihook_defs,
+                     '-I' + str(ihook / 'include'), '-I' + str(ihook / 'src')]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(
+                lambda pair: subprocess.run([*ihook_cmd, '-c', pair[0], '-o', pair[1]], check=True),
+                zip(ihook_sources, ihook_objects)))
+        relro_test = build / 'relro_cow_test'
+        subprocess.run([*common, '-DYUKIIHOOK_STATIC=1',
+                        '-I' + str(root), '-I' + str(root / 'kernel'),
+                        tests / 'relro_cow_test.cpp',
+                        root / 'userspace/zygisk/endpoint.cpp',
+                        *plt_objects, *ihook_objects, '-Wl,-rpath,$ORIGIN', '-ldl',
+                        '-o', relro_test], check=True)
+        subprocess.run([str(relro_test), str(build / 'librelro_cow_fixture.so')],
+                       check=True, timeout=30)
 
 
 def main():

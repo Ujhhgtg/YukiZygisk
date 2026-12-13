@@ -1,0 +1,4 @@
+node_modules/
+public/avatars/
+public/contributors.json
+.env*.local

@@ -21,6 +21,9 @@ void zygisk_cleanup_tango_stub();
 uint32_t zygisk_snapshot_process_flags(int uid);
 /* 0=inject, 1=inject+umount, 2=skip+umount. */
 int zygisk_inject_decision(int uid);
+bool zygisk_modules_force_denylist_unmount();
+bool zygisk_should_clean_webview_zygote(int uid, bool is_child_zygote);
+bool zygisk_enter_clean_mount_ns();
 void zygisk_revert_mounts();
 struct CoreCleanupResult {
   bool jni_restored = false;
@@ -28,14 +31,17 @@ struct CoreCleanupResult {
   bool plt_quiescent = false;
 };
 CoreCleanupResult zygisk_self_unhook(JNIEnv *env);
+bool zygisk_inline_hooks_idle();
 bool zygisk_release_hook_storage();
 bool zygisk_original_output_allowed(void **output);
 bool zygisk_restore_module_hooks(JNIEnv *env, int owner);
 bool yz_capture_ready();
 bool yz_capture_outside(uintptr_t base, size_t span);
+void yz_mark_runtime_header_touched() noexcept;
 void yz_drop_runtime_header_pages();
 bool zygisk_specialize_fully_inline_hooked();
 void zygisk_self_destruct(JNIEnv *env, bool isolated);
+void zygisk_discard_preloaded_modules();
 bool zygisk_app_core_unload_safe();
 void zygisk_load_modules(JNIEnv *env);
 void zygisk_run_app_pre(zygisk::AppSpecializeArgs *args);

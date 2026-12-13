@@ -7,9 +7,10 @@
 set(VIOLA_SHARED "${CMAKE_SOURCE_DIR}/shared/viola")
 add_library(viola_crypto STATIC
   "${VIOLA_SHARED}/viola.c"
-  "${VIOLA_SHARED}/vendor/monocypher.c"
-  "${VIOLA_SHARED}/vendor/monocypher-ed25519.c")
-target_include_directories(viola_crypto PUBLIC "${VIOLA_SHARED}" "${VIOLA_BUILD_DIR}")
+  "${VIOLA_SHARED}/viola_libecc.c")
+target_include_directories(viola_crypto
+  PUBLIC "${VIOLA_SHARED}" "${VIOLA_BUILD_DIR}"
+  PRIVATE "${VIOLA_SHARED}/vendor/libecc/include")
 target_compile_features(viola_crypto PUBLIC c_std_11)
 target_compile_options(viola_crypto PRIVATE -Os -ffunction-sections -fdata-sections)
 
@@ -45,11 +46,19 @@ if(ANDROID)
   if(ANDROID_STL STREQUAL "c++_shared")
     message(FATAL_ERROR "Viola requires c++_static; no module-provided runtime libraries")
   endif()
+  set(viola_saved_library_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+  set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+  find_library(VIOLA_ZLIB_STATIC NAMES z REQUIRED)
+  set(CMAKE_FIND_LIBRARY_SUFFIXES "${viola_saved_library_suffixes}")
+  target_link_libraries(viola PRIVATE "${VIOLA_ZLIB_STATIC}")
   target_compile_options(viola_module_loader PRIVATE -Oz -flto -fPIE)
   target_compile_options(viola_crypto PRIVATE -Oz -flto -fPIE)
   target_compile_options(viola PRIVATE -Oz -flto -fPIE)
   # The tested static PIE failed before main on the target device. Use the
   # system linker/libc, with a clean launch environment and kernel VMA admission.
   target_link_options(viola PRIVATE -pie -flto -Wl,-z,max-page-size=16384)
+else()
+  find_package(ZLIB REQUIRED)
+  target_link_libraries(viola PRIVATE ZLIB::ZLIB)
 endif()
 yz_viola_identity(viola 1)

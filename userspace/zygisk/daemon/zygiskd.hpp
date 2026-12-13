@@ -12,8 +12,11 @@
 
 namespace zygiskd {
 
-// Internal GetProcessFlags bit; never expose it through the module API.
+// Internal GetProcessFlags bits; never expose them through the module API.
 inline constexpr uint32_t kProcessIsManager = 1u << 31;
+inline constexpr uint32_t kCleanWebviewZygote = 1u << 30;
+inline constexpr uint32_t kInternalProcessFlagsMask =
+    kProcessIsManager | kCleanWebviewZygote;
 
 /* One-byte request protocol. */
 enum class Request : uint8_t {
@@ -45,7 +48,18 @@ enum class Request : uint8_t {
   PatchTextV2 = 29,
   // Root-only, stopped Android -> refreshed catalog and health.
   RestartAndroid = 30,
+  InstallCleanMountNs = 37,
+  AcquireModuleBatch = 38,
+  FinishModuleBatch = 39,
+  QueryChildDecision = 40,
 };
+
+struct InstallCleanMountNsRequest {
+  uint32_t generation;
+  uint32_t reserved;
+  uint64_t user_status_ptr;
+};
+static_assert(sizeof(InstallCleanMountNsRequest) == 16);
 
 enum class LogLevel : uint8_t {
   Debug = 0,
@@ -98,6 +112,82 @@ struct ZygoteModuleReport {
 
 static_assert(sizeof(ModuleInfo) == 64);
 static_assert(sizeof(ZygoteModuleReport) == 76);
+
+inline constexpr uint32_t kBatchChunkMaxFds = 16;
+
+enum ModuleBatchEntryFlags : uint8_t {
+  kModuleBatchSuspended = 1u << 0,
+  kModuleBatchHasImageFd = 1u << 1,
+  kModuleBatchHasDepDirFd = 1u << 2,
+  kModuleBatchFixedLabel = 1u << 3,
+  kModuleBatchDeferred = 1u << 4,
+  kModuleBatchLoadFailed = 1u << 5,
+};
+
+struct AcquireModuleBatchRequest {
+  uint64_t requested_mask;
+  uint8_t premap_only;
+  uint8_t include_mask_only;
+  uint16_t reserved;
+  uint32_t reserved2;
+};
+
+struct ModuleBatchHeader {
+  uint64_t catalog_cookie;
+  uint8_t config_bytes[4];
+  uint32_t total_modules;
+  uint8_t fixed_policy_active;
+  uint8_t policy_armed;
+  uint16_t reserved;
+  uint32_t reserved2;
+};
+
+struct ModuleBatchEntry {
+  uint32_t id;
+  uint8_t flags;
+  uint8_t reserved[3];
+  char module_id[kNativeModuleNameMax];
+};
+
+struct ZygoteModuleOutcome {
+  uint32_t id;
+  uint8_t state;
+  uint8_t reserved[3];
+  char module_id[kNativeModuleNameMax];
+};
+
+struct FinishModuleBatchRequest {
+  uint32_t zygote_pid;
+  uint32_t generation;
+  uint32_t report_count;
+  uint8_t restore_policy;
+  uint8_t reserved[3];
+};
+
+inline constexpr uint8_t kFinishBatchAckHandled = 1u << 0;
+inline constexpr uint8_t kFinishBatchAckPolicyRestored = 1u << 1;
+inline constexpr uint8_t kFinishBatchAckReportsAccepted = 1u << 2;
+
+struct QueryChildDecisionRequest {
+  uint32_t uid;
+};
+
+struct QueryChildDecisionResponse {
+  uint64_t catalog_cookie;
+  uint64_t suspended_mask_low64;
+  uint32_t process_flags;
+  uint8_t config_bytes[4];
+  uint32_t total_modules;
+  uint32_t reserved;
+};
+
+static_assert(sizeof(AcquireModuleBatchRequest) == 16);
+static_assert(sizeof(ModuleBatchHeader) == 24);
+static_assert(sizeof(ModuleBatchEntry) == 72);
+static_assert(sizeof(ZygoteModuleOutcome) == 72);
+static_assert(sizeof(FinishModuleBatchRequest) == 16);
+static_assert(sizeof(QueryChildDecisionRequest) == 4);
+static_assert(sizeof(QueryChildDecisionResponse) == 32);
 
 #if defined(__LP64__)
 inline constexpr char kDaemonLabel[] = "zygiskd64";

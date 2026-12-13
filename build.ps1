@@ -31,7 +31,7 @@ Options:
   -h, --help                  Show this help
 
 Environment:
-  Node.js 24 and npm are required for WebUI packaging.
+  Node.js 24 and pnpm are required for WebUI packaging.
   ANDROID_SDK_ROOT / ANDROID_HOME
   ANDROID_NDK_HOME / ANDROID_NDK
   DDK_RELEASE / YZ_DDK_RELEASE (default: 20260828 for docker fallback)
@@ -380,10 +380,12 @@ function Build-ViolaHost {
 	$compiler = if ($env:VIOLA_HOST_CC) { $env:VIOLA_HOST_CC } else { 'clang' }
 	$verifier = Join-Path $script:OutDir 'viola-host.exe'
 	$shared = Join-Path $script:RepoRoot 'shared/viola'
-	$compileArguments = @('-std=c11', '-O2', '-D_CRT_SECURE_NO_WARNINGS', "-I$shared", "-I$script:ViolaContext",
+	$libeccInclude = Join-Path $shared 'vendor/libecc/include'
+	$compileArguments = @('-std=c11', '-O2', '-D_CRT_SECURE_NO_WARNINGS',
+		"-I$shared", "-I$libeccInclude", "-I$script:ViolaContext",
 		(Join-Path $script:RepoRoot 'userspace/viola/host_verify.c'),
-		(Join-Path $shared 'viola.c'), (Join-Path $shared 'vendor/monocypher.c'),
-		(Join-Path $shared 'vendor/monocypher-ed25519.c'), '-o', $verifier)
+		(Join-Path $shared 'viola.c'),
+		(Join-Path $shared 'viola_libecc.c'), '-o', $verifier)
 	Invoke-Native -FilePath $compiler -ArgumentList $compileArguments | Out-Host
 	return $verifier
 }
@@ -424,14 +426,13 @@ function Build-Userspace {
 }
 
 function Build-WebUI {
-	$nodeCommand = Ensure-Command 'node'
-	$npmCommand = Ensure-Command 'npm'
-	if (-not $nodeCommand -or -not $npmCommand) {
-		throw 'Node.js 24 and npm are required for WebUI packaging. Add them to PATH.'
+	$pnpmCommand = Ensure-Command 'pnpm'
+	if (-not $pnpmCommand) {
+		throw 'Node.js 24 and pnpm are required for WebUI packaging. Add them to PATH.'
 	}
-	$webuiTools = Join-Path $script:RepoRoot 'tools/webui'
-	Invoke-Native -FilePath $npmCommand -ArgumentList @('ci', '--include=dev', '--no-audit', '--no-fund') -WorkingDirectory $webuiTools
-	Invoke-Native -FilePath $npmCommand -ArgumentList @('run', 'bundle') -WorkingDirectory $webuiTools
+	$webuiDir = Join-Path $script:RepoRoot 'webui'
+	Invoke-Native -FilePath $pnpmCommand -ArgumentList @('install', '--frozen-lockfile') -WorkingDirectory $webuiDir
+	Invoke-Native -FilePath $pnpmCommand -ArgumentList @('build') -WorkingDirectory $webuiDir
 }
 
 function Stage-Module {

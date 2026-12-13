@@ -43,16 +43,19 @@ if(CCACHE_PROGRAM)
     set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
 endif()
 
-# Each Core owns a private YukiPLT registry until its explicit retirement.
-set(YUKIPLT_LIBRARY_TYPE STATIC CACHE STRING "" FORCE)
+# Each Core owns private YukiConnector, YukiLinker, YukiPLT and YukiIhook state until retirement.
+set(YUKICONNECTOR_LIBRARY_TYPE STATIC CACHE STRING "" FORCE)
+set(YUKICONNECTOR_WITH_LINKER ON CACHE STRING "" FORCE)
+set(YUKICONNECTOR_WITH_PLT ON CACHE STRING "" FORCE)
+set(YUKICONNECTOR_WITH_IHOOK ON CACHE STRING "" FORCE)
+set(YUKICONNECTOR_BUILD_LINKER_BOOTSTRAP ON CACHE BOOL "" FORCE)
+set(YUKICONNECTOR_LTO ON CACHE BOOL "" FORCE)
+set(YUKICONNECTOR_STEALTH_EMBED ON CACHE BOOL "" FORCE)
+set(YUKICONNECTOR_SYSTEM_PHDR_ITERATOR "core_system_iterate_phdr" CACHE STRING "" FORCE)
 if(NOT DEFINED ANDROID_ABI)
     set(ANDROID_ABI "${CMAKE_ANDROID_ARCH_ABI}")
 endif()
-add_subdirectory(../third_party/yukiplt ${CMAKE_BINARY_DIR}/yukiplt)
-add_subdirectory(../third_party/yukilinker ${CMAKE_BINARY_DIR}/yukilinker EXCLUDE_FROM_ALL)
-target_compile_definitions(yukiplt PRIVATE YUKIPLT_SYSTEM_PHDR_ITERATOR=core_system_iterate_phdr)
-target_compile_options(yukiplt PRIVATE -fexceptions -fno-stack-protector
-    -fno-c++-static-destructors -ffunction-sections -fdata-sections)
+add_subdirectory(../third_party/yukiconnector ${CMAKE_BINARY_DIR}/yukiconnector EXCLUDE_FROM_ALL)
 set_source_files_properties(src/core.cpp src/hook.cpp src/hyos_runtime.cpp
     src/yukizncore.cpp src/process_maps.cpp src/linker_runtime.cpp
     src/native_bionic.cpp src/exit_cleanup.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
@@ -63,6 +66,7 @@ add_library(zygisk SHARED
     src/core.cpp
     src/exit_cleanup.cpp
     src/core_bindings.cpp
+    src/connector_runtime.cpp
     src/plt_lifecycle.cpp
     src/process_maps.cpp
     src/loader_handoff.cpp
@@ -71,7 +75,7 @@ add_library(zygisk SHARED
     src/linker_runtime.cpp
     src/native_bionic.cpp
     ${YUKIZYGISK_ENTRY_SOURCES}
-    # synchronous self-unmap: capture-stub template + tail-call munmap.
+    # synchronous self-unmap tail-call stubs.
     src/self_unmap.S
     # solist unlink and maps hiding helpers.
     src/solist.cpp
@@ -87,7 +91,8 @@ target_include_directories(zygisk PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../..)  # repo root for uapi/yukizygisk.h
 
 target_compile_options(zygisk PRIVATE
-    -Os -fno-exceptions -fno-rtti
+    "$<$<NOT:$<CONFIG:Debug>>:-Oz>" -fno-exceptions -fno-rtti
+    "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANGUAGE:C,CXX>>:-flto=full>"
     -ffunction-sections -fdata-sections -fvisibility=hidden
     # zygisk core is injected and runs across fork()+specialize, where the
     # stack canary in TLS shifts -- disable the stack protector to avoid
@@ -101,14 +106,16 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         YUKIZYGISK_RUNTIME_LOG=1
         YUKIZYGISK_LOG_SOURCE=1)
 endif()
-target_link_libraries(zygisk PRIVATE dl YukiPLT::yukiplt)
-yukilinker_add_runtime_sources(zygisk)
+target_link_libraries(zygisk PRIVATE dl YukiConnector::yukiconnector)
 add_dependencies(zygisk yukilinker_bootstrap)
 target_link_options(zygisk PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/zygisk.map" -Wl,--wrap=dl_iterate_phdr -Wl,--wrap=dl_unwind_find_exidx -Wl,--gc-sections -Wl,--strip-all
                     -Wl,--as-needed -Wl,--exclude-libs,ALL
                     -Wl,-z,now -Wl,-z,relro -Wl,-Bsymbolic-functions
                     -Wl,--wrap=pthread_key_create -Wl,--wrap=pthread_key_delete -Wl,--wrap=fork
-                    -Wl,-z,max-page-size=16384)
+                    -Wl,-z,max-page-size=16384
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Oz>"
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-flto=full>"
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--icf=safe>")
 
 add_library(yukizncore SHARED
     ../endpoint.cpp
@@ -117,6 +124,7 @@ add_library(yukizncore SHARED
     src/loader_finalizer.S
     src/yukizncore.cpp
     src/core_bindings.cpp
+    src/connector_runtime.cpp
     src/plt_lifecycle.cpp
     src/process_maps.cpp
     src/loader_handoff.cpp
@@ -139,7 +147,8 @@ target_include_directories(yukizncore PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xz-embedded
     ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 target_compile_options(yukizncore PRIVATE
-    -Os
+    "$<$<NOT:$<CONFIG:Debug>>:-Oz>"
+    "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANGUAGE:C,CXX>>:-flto=full>"
     -ffunction-sections -fdata-sections -fvisibility=hidden
     -fno-stack-protector
     $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
@@ -150,14 +159,16 @@ target_compile_definitions(yukizncore PRIVATE
     XZ_DEC_ANY_CHECK=1
     XZ_INTERNAL_CRC32=1
     NOINLINE=noinline_for_stack)
-target_link_libraries(yukizncore PRIVATE dl YukiPLT::yukiplt)
-yukilinker_add_runtime_sources(yukizncore)
+target_link_libraries(yukizncore PRIVATE dl YukiConnector::yukiconnector)
 add_dependencies(yukizncore yukilinker_bootstrap)
 target_link_options(yukizncore PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/yukizncore.map" -Wl,--wrap=dl_iterate_phdr -Wl,--wrap=dl_unwind_find_exidx -Wl,--gc-sections -Wl,--strip-all
                     -Wl,--as-needed -Wl,--exclude-libs,ALL
                     -Wl,-z,now -Wl,-z,relro -Wl,-Bsymbolic-functions
                     -Wl,--wrap=pthread_key_create -Wl,--wrap=pthread_key_delete -Wl,--wrap=fork
-                    -Wl,-z,max-page-size=16384)
+                    -Wl,-z,max-page-size=16384
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Oz>"
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-flto=full>"
+                    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--icf=safe>")
 
 # Publish a stripped SDK bootstrap beside both Core artifacts.
 set_target_properties(yukilinker_bootstrap PROPERTIES

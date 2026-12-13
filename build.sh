@@ -57,7 +57,7 @@ YukiZygisk local build and module packager.
 Usage:
   ./build.sh [prepare|viola|package|kernel|daemon|ctl|payloads|webui|clean] [options]
 
-WebUI packaging requires Node.js 24 and npm (also available as ./build.sh webui).
+WebUI packaging requires Node.js 24 and pnpm (also available as ./build.sh webui).
 
 Options:
   -k, --kmi KMI              Build/package one DDK target (default: .ddk-version)
@@ -545,11 +545,13 @@ build_host_verifier() {
 	local compiler="${HOST_CC:-cc}"
 	need_cmd "$compiler"
 	mkdir -p "$OUT_DIR"
-	"$compiler" -std=c11 -O2 -I"$PROJECT_ROOT/shared/viola" -I"$VIOLA_CONTEXT" \
+	"$compiler" -std=c11 -O2 \
+		-I"$PROJECT_ROOT/shared/viola" \
+		-I"$PROJECT_ROOT/shared/viola/vendor/libecc/include" \
+		-I"$VIOLA_CONTEXT" \
 		"$PROJECT_ROOT/userspace/viola/host_verify.c" \
 		"$PROJECT_ROOT/shared/viola/viola.c" \
-		"$PROJECT_ROOT/shared/viola/vendor/monocypher.c" \
-		"$PROJECT_ROOT/shared/viola/vendor/monocypher-ed25519.c" \
+		"$PROJECT_ROOT/shared/viola/viola_libecc.c" \
 		-o "$OUT_DIR/viola-host"
 }
 
@@ -576,13 +578,12 @@ stage_payloads() {
 }
 
 build_webui() {
-	need_cmd node
-	need_cmd npm
-	info "Bundle module WebUI"
+	need_cmd pnpm
+	info "Build module WebUI"
 	(
-		cd "$PROJECT_ROOT/tools/webui"
-		npm ci --include=dev --no-audit --no-fund
-		npm run bundle
+		cd "$PROJECT_ROOT/webui"
+		pnpm install --frozen-lockfile
+		pnpm build
 	)
 }
 
