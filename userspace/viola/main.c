@@ -375,8 +375,8 @@ static int verify_package(struct package *package, uint32_t selected_kmi) {
 
 /* Admission syscalls must originate in Viola's authenticated executable VMA,
  * rather than in the shared libc syscall trampoline. */
-static long admission_syscall(long number, unsigned long a0, unsigned long a1,
-                              unsigned long a2) {
+static long admission_syscall4(long number, unsigned long a0, unsigned long a1,
+                               unsigned long a2, unsigned long a3) {
   /* lkmloader may spend time relocating a fallback image. Check at every
    * actual loading syscall, after all hashing/copying/relocation work. */
   if ((number == SYS_init_module || number == SYS_finit_module) &&
@@ -384,11 +384,11 @@ static long admission_syscall(long number, unsigned long a0, unsigned long a1,
     errno = EAGAIN;
     return -1;
   }
-#if defined(__aarch64__)
+#if defined(__ANDROID__) && defined(__aarch64__)
   register unsigned long x0 __asm__("x0") = a0;
   register unsigned long x1 __asm__("x1") = a1;
   register unsigned long x2 __asm__("x2") = a2;
-  register unsigned long x3 __asm__("x3") = 0;
+  register unsigned long x3 __asm__("x3") = a3;
   register unsigned long x4 __asm__("x4") = 0;
   register long x8 __asm__("x8") = number;
   __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3),
@@ -399,13 +399,19 @@ static long admission_syscall(long number, unsigned long a0, unsigned long a1,
   }
   return (long)x0;
 #else
-  return syscall(number, a0, a1, a2, 0UL, 0UL);
+  return syscall(number, a0, a1, a2, a3, 0UL);
 #endif
 }
 
-static int control_open(unsigned option, unsigned magic) {
+static long admission_syscall(long number, unsigned long a0, unsigned long a1,
+                              unsigned long a2) {
+  return admission_syscall4(number, a0, a1, a2, 0UL);
+}
+
+static int control_open(unsigned magic2) {
   int fd = -ENODEV;
-  (void)admission_syscall(SYS_prctl, option, magic, (unsigned long)&fd);
+  (void)admission_syscall4(SYS_reboot, YZ_REBOOT_MAGIC1, magic2,
+                           YZ_REBOOT_CMD_OPEN, (unsigned long)&fd);
   return fd;
 }
 
@@ -443,16 +449,39 @@ static int module_present(const char *name) {
   return found;
 }
 
+static int android17_uses_kg5(const char *tag) {
+  const char *gen = tag + strlen("android17");
+  if (*gen != '-')
+    return 0;
+  ++gen;
+  size_t len = strcspn(gen, "-");
+  while (len > 1 && *gen == '0') {
+    ++gen;
+    --len;
+  }
+  return len == 1 && *gen >= '0' && *gen <= '5';
+}
+
 static uint32_t detect_kmi(struct package *package) {
   struct utsname uts;
   char name[64];
   unsigned major, minor, android;
   if (uname(&uts))
     return 0;
-  const char *part = strstr(uts.release, "android");
+  /* Match the installer's last numeric Android tag. */
+  const char *part = NULL;
+  for (const char *p = uts.release; (p = strstr(p, "android")); ++p) {
+    char first = p[strlen("android")];
+    if (first >= '0' && first <= '9')
+      part = p;
+  }
   if (sscanf(uts.release, "%u.%u", &major, &minor) == 2 && part &&
       sscanf(part, "android%u", &android) == 1) {
-    snprintf(name, sizeof(name), "android%u-%u.%u", android, major, minor);
+    const char *suffix = "";
+    if (android == 17 && major == 6 && minor == 18)
+      suffix = android17_uses_kg5(part) ? "-kg5" : "-kg6";
+    snprintf(name, sizeof(name), "android%u-%u.%u%s", android, major, minor,
+             suffix);
     int kmi = viola_kmi_id(name);
     return kmi > 0 ? (uint32_t)kmi : 0;
   }
@@ -896,7 +925,7 @@ static int launch_worker(struct package *package, int ready, int loaded,
     result = load_kernel(package, kmi);
   if (result)
     return failure("kernel image", result);
-  int control = control_open(YZ_PRCTL_VIOLA_OPTION, YZ_PRCTL_VIOLA_MAGIC);
+  int control = control_open(YZ_REBOOT_VIOLA_MAGIC2);
   if (control < 0)
     return failure("launcher claim", control);
   struct yz_viola_status status;
@@ -1007,7 +1036,7 @@ static int launch(struct package *package, int64_t deadline) {
   if (runtime)
     return runtime;
   struct yz_viola_status status;
-  int query = control_open(YZ_PRCTL_CONTROL_OPTION, YZ_PRCTL_CONTROL_MAGIC);
+  int query = control_open(YZ_REBOOT_CONTROL_MAGIC2);
   int loaded = module_present("yukizygisk");
   int result = 0;
   if (loaded < 0) {
@@ -1105,7 +1134,7 @@ static int launch(struct package *package, int64_t deadline) {
       result = ready == 'R' ? -EUCLEAN : ready == 'B' ? -EBUSY : -EIO;
       break;
     }
-    query = control_open(YZ_PRCTL_CONTROL_OPTION, YZ_PRCTL_CONTROL_MAGIC);
+    query = control_open(YZ_REBOOT_CONTROL_MAGIC2);
     result = query < 0 ? query : read_status(query, &status);
     if (query >= 0)
       close(query);
@@ -1213,7 +1242,7 @@ static int ensure_daemons(struct package *package, unsigned abi) {
     return result;
   if (!health_timeout(deadline))
     return -ETIMEDOUT;
-  int query = control_open(YZ_PRCTL_CONTROL_OPTION, YZ_PRCTL_CONTROL_MAGIC);
+  int query = control_open(YZ_REBOOT_CONTROL_MAGIC2);
   if (query < 0)
     return query;
   struct yz_viola_status initial, status;

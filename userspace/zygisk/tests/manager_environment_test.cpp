@@ -21,6 +21,7 @@ static long driver_syscall(long, ...);
 #undef ioctl
 #undef prctl
 #undef syscall
+#include "userspace/zygisk/core/src/checked_storage.hpp"
 #include "userspace/zygisk/daemon/zygiskd.hpp"
 
 static uint32_t manager_uid = 10420;
@@ -118,10 +119,22 @@ void *app_args_for(Module &, zygisk::AppSpecializeArgs *args,
                    AppSpecializeArgs_v1 *) {
   return args;
 }
+// This fixture exercises manager publication with no module callbacks.
+namespace yukizygisk::module_exceptions {
+bool post_app(void (*)(void *, const zygisk::AppSpecializeArgs *), void *,
+              const zygisk::AppSpecializeArgs *) noexcept {
+  assert(false && "unexpected module callback in the zero-module fixture");
+  return false;
+}
+} // namespace yukizygisk::module_exceptions
+void quarantine_module(Module &, const char *) {
+  assert(false && "unexpected module quarantine in the zero-module fixture");
+}
 void unload_requested_modules(JNIEnv *) {}
 void yz_drop_runtime_header_pages() {}
 void zd_load_config() {}
-static std::vector<Module> g_modules; // No installed Zygisk modules.
+static yukizygisk::CheckedVector<Module>
+    g_modules; // No installed Zygisk modules.
 static std::atomic<int> g_plt_callback_tid{0};
 static Module *g_cur = nullptr;
 static std::atomic<uint64_t> g_process_flags{0};
@@ -241,9 +254,11 @@ int main() {
     // FORCE_DENYLIST_UNMOUNT module option wiring.
     g_modules.clear();
     assert(!zygisk_modules_force_denylist_unmount());
-    g_modules.push_back(Module{nullptr, 1u << zygisk::DLCLOSE_MODULE_LIBRARY});
+    assert(g_modules.try_push_back(
+        Module{nullptr, 1u << zygisk::DLCLOSE_MODULE_LIBRARY}));
     assert(!zygisk_modules_force_denylist_unmount());
-    g_modules.push_back(Module{nullptr, 1u << zygisk::FORCE_DENYLIST_UNMOUNT});
+    assert(g_modules.try_push_back(
+        Module{nullptr, 1u << zygisk::FORCE_DENYLIST_UNMOUNT}));
     assert(zygisk_modules_force_denylist_unmount());
     g_modules.clear();
   }

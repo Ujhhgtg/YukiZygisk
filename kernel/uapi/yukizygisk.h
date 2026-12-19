@@ -17,10 +17,9 @@
 #define YZ_NL_GROUP_EVENTS 1
 #define YZ_NL_MSG_EVENT 0x10
 
-#define YZ_PRCTL_BOOTSTRAP_OPTION 0x595a0001
-#define YZ_PRCTL_BOOTSTRAP_MAGIC_YUKIHOOK 0x6b6f6f68696b7579ULL
-#define YZ_PRCTL_CONTROL_OPTION 0x595a0002
-#define YZ_PRCTL_CONTROL_MAGIC 0x797a6374
+#define YZ_REBOOT_MAGIC1 0x595a5242U
+#define YZ_REBOOT_CONTROL_MAGIC2 0x797a6374U
+#define YZ_REBOOT_CMD_OPEN 0U
 
 enum yz_event_type {
 	/* Deprecated: no longer emitted on child UID specialization. */
@@ -191,7 +190,7 @@ struct yz_endpoint_fd_cmd {
 };
 
 #define YZ_CHILD_SNAPSHOT_OFFSET 128U
-#define YZ_CHILD_SNAPSHOT_VERSION 1U
+#define YZ_CHILD_SNAPSHOT_VERSION 2U
 #define YZ_UID_POLICY_SNAP_MAX 480U
 
 #define YZ_SNAP_F_VALID (1U << 0)
@@ -230,6 +229,8 @@ struct yz_child_snapshot {
 	__u32 clean_mnt_ns_generation;
 	__u32 manager_appid;
 	__u32 entry_count;
+	__u32 prctl_option;
+	__u32 prctl_reserved;
 	__aligned_u64 prctl_cookie;
 	struct yz_uid_policy_entry entries[YZ_UID_POLICY_SNAP_MAX];
 };
@@ -252,18 +253,40 @@ struct yz_child_snapshot_publish_cmd {
 	__u32 manager_appid;
 };
 
-#define YZ_PRCTL_CHILD_OPTION 0x595a0004U
 #define YZ_PRCTL_SUBOP_INSTALL_CLEAN_MNT_NS 1U
 #define YZ_PRCTL_SUBOP_QUERY_UID_FLAGS 2U
 #define YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE 3U
+#define YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA 4U
 #define YZ_PRCTL_UID_FLAGS_TAG 0x100U
+
+#define YZ_REMAP_MADV_HUGEPAGE (1U << 0)
+#define YZ_REMAP_MADV_NOHUGEPAGE (1U << 1)
+#define YZ_REMAP_MADV_SEQUENTIAL (1U << 2)
+#define YZ_REMAP_MADV_RANDOM (1U << 3)
+#define YZ_REMAP_MADV_DONTDUMP (1U << 4)
+#define YZ_REMAP_MADV_DONTFORK (1U << 5)
+#define YZ_REMAP_MADV_WIPEONFORK (1U << 6)
 
 struct yz_prctl_verify_text_cmd {
 	__aligned_u64 addr;
+	__aligned_u64 endpoint_addr;
 	__u32 len;
 	__u32 page_size;
 	__u8 patched[YZ_PATCH_TEXT_MAX];
 	__u8 saved[YZ_PATCH_TEXT_MAX];
+};
+
+struct yz_prctl_remap_text_cmd {
+	__aligned_u64 addr;
+	__aligned_u64 endpoint_addr;
+	__u32 len;
+	__u32 page_size;
+	__u8 patched[YZ_PATCH_TEXT_MAX];
+	__u8 saved[YZ_PATCH_TEXT_MAX];
+	__aligned_u64 vma_start;
+	__aligned_u64 vma_len;
+	__u32 restore_madvise;
+	__u32 reserved;
 };
 
 #define YZ_PATCH_V2_REJECTED 0

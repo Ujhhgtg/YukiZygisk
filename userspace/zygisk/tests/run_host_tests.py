@@ -1425,6 +1425,9 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
     note_start = daemon_src.index('void note_reported_zygote_module(')
     note_fn = daemon_src[note_start:daemon_src.index('\n}', note_start) + 2]
     core_src = (root / 'userspace/zygisk/core/src/core.cpp').read_text()
+    record_start = core_src.index('void record_module_outcome(')
+    (build / 'record_outcome.inc').write_text(
+        core_src[record_start:core_src.index('\n}', record_start) + 2])
     prctl_start = core_src.index('bool try_prctl_query_uid_flags(')
     zd_end = core_src.index('\n}', core_src.index('bool zd_get_flags(', prctl_start)) + 2
     (build / 'note_reported.inc').write_text(note_fn)
@@ -1439,10 +1442,12 @@ with tempfile.TemporaryDirectory(prefix='yz-host-tests-', dir=Path.home()) as te
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <vector>
 #include "load_config.hpp"
 #include "uapi/yukizygisk.h"
+#include "userspace/zygisk/core/src/checked_storage.hpp"
 #include "userspace/zygisk/core/src/log.hpp"
 #include "userspace/zygisk/daemon/zygiskd.hpp"
 #include "userspace/zygisk/endpoint.hpp"
@@ -1461,7 +1466,9 @@ int connect(Deadline, bool) {
   errno = ECONNREFUSED;
   return -1;
 }
-bool read_snapshot(yz_child_snapshot &snapshot) {
+bool read_snapshot(yz_child_snapshot &snapshot, uintptr_t *out_page_addr) {
+  if (out_page_addr != nullptr)
+    *out_page_addr = 0;
   if (!g_fake_snap_ok)
     return false;
   snapshot = g_fake_snap;
@@ -1514,8 +1521,11 @@ static bool write_all(int, const void *, size_t) { return false; }
 static bool read_all(int, void *, size_t) { return false; }
 static void zd_load_config() {}
 static bool zd_get_flags_legacy(int, uint32_t *) { return false; }
+static int g_prctl_calls = 0;
 static int fake_prctl(int option, ...) {
-  if (static_cast<uint32_t>(option) != YZ_PRCTL_CHILD_OPTION)
+  ++g_prctl_calls;
+  if (g_fake_snap.prctl_option == 0 ||
+      static_cast<uint32_t>(option) != g_fake_snap.prctl_option)
     return -1;
   va_list ap;
   va_start(ap, option);
@@ -1542,8 +1552,30 @@ static int fake_prctl(int option, ...) {
 #include "zd_get_flags.inc"
 #undef prctl
 
+using Outcomes = yukizygisk::CheckedVector<zygiskd::ZygoteModuleOutcome>;
+static Outcomes g_pending_module_outcomes;
+static uint32_t g_monitor_zygote_generation = 9;
+static unsigned fallback_count = 0;
+static bool fail_next_allocation = false;
+
+extern "C" void *__real_malloc(std::size_t) noexcept;
+extern "C" void *__wrap_malloc(std::size_t size) noexcept {
+  if (fail_next_allocation) {
+    fail_next_allocation = false;
+    return nullptr;
+  }
+  return __real_malloc(size);
+}
+
+static void zd_report_zygote_module(const char *module_id, uint8_t state) {
+  assert(std::string_view(module_id) == "m2");
+  assert(state == YZ_RUNTIME_STATE_INJECTED);
+  ++fallback_count;
+}
+#include "record_outcome.inc"
+
 static bool should_skip_finish_batch(
-    const std::vector<zygiskd::ZygoteModuleOutcome> &outcomes, bool restore,
+    const Outcomes &outcomes, bool restore,
     uint32_t gen, uint64_t cookie, const yz_child_snapshot &snap) {
   if (restore || gen == 0 || cookie == 0)
     return false;
@@ -1584,10 +1616,21 @@ int main() {
   snap.catalog_cookie = 0xabcULL;
   snap.reported_zygote_generation = 9;
   snap.reported_success_mask_low64 = (1ULL << 0) | (1ULL << 2);
-  std::vector<zygiskd::ZygoteModuleOutcome> outcomes{
-      {0, YZ_RUNTIME_STATE_INJECTED, {}, "m0"},
-      {2, YZ_RUNTIME_STATE_INJECTED, {}, "m2"},
-  };
+  assert(g_pending_module_outcomes.try_reserve(1));
+  record_module_outcome(0, "m0", YZ_RUNTIME_STATE_INJECTED);
+  assert(g_pending_module_outcomes.size() == 1 && fallback_count == 0);
+  fail_next_allocation = true;
+  record_module_outcome(2, "m2", YZ_RUNTIME_STATE_INJECTED);
+  assert(!fail_next_allocation && fallback_count == 1);
+  assert(g_pending_module_outcomes.size() == 1);
+  assert(g_pending_module_outcomes[0].id == 0);
+  assert(std::string_view(g_pending_module_outcomes[0].module_id) == "m0");
+  record_module_outcome(2, "m2", YZ_RUNTIME_STATE_INJECTED);
+  Outcomes outcomes;
+  outcomes.swap(g_pending_module_outcomes);
+  assert(g_pending_module_outcomes.empty() && fallback_count == 1);
+  assert(outcomes.size() == 2 && outcomes[1].id == 2);
+  assert(std::string_view(outcomes[1].module_id) == "m2");
   assert(should_skip_finish_batch(outcomes, false, 9, 0xabcULL, snap));
   assert(!should_skip_finish_batch(outcomes, true, 9, 0xabcULL, snap));
   assert(!should_skip_finish_batch(outcomes, false, 8, 0xabcULL, snap));
@@ -1621,6 +1664,7 @@ int main() {
   g_fake_snap.size = sizeof(g_fake_snap);
   g_fake_snap.flags = YZ_SNAP_F_VALID;
   g_fake_snap.manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
+  g_fake_snap.prctl_option = 0x3580a4c1U;
   g_fake_snap.prctl_cookie = 0x123456789abcdef0ULL;
   yz_config snap_cfg = yukizygisk::config::defaults;
   snap_cfg.denylist_mode = 0;
@@ -1646,6 +1690,17 @@ int main() {
          out_flags == zygiskd::kProcessIsManager);
   assert(g_daemon_connect_attempts == 0);
 
+  const int prctl_before = g_prctl_calls;
+  yz_child_snapshot disarmed = g_fake_snap;
+  disarmed.prctl_option = 0;
+  assert(!try_prctl_query_uid_flags(disarmed, 10420, &out_flags));
+  assert(g_prctl_calls == prctl_before);
+
+  yz_child_snapshot wrong_opt = g_fake_snap;
+  wrong_opt.prctl_option = 0x3580a4c2U;
+  assert(!try_prctl_query_uid_flags(wrong_opt, 10420, &out_flags));
+  assert(g_prctl_calls == prctl_before + 1);
+
   puts("PASS: child log suppression and batch dedup fast path");
   return 0;
 }
@@ -1654,6 +1709,7 @@ int main() {
     run(compiler, *flags, '-I' + str(build),
         '-I' + str(root / 'userspace/zygisk/core/src'),
         '-DYUKIZYGISK_RUNTIME_LOG=1', '-DYUKIZYGISK_LOG_SOURCE=1',
+        '-fno-builtin-malloc', '-Wl,--wrap=malloc',
         str(child_fast_path_test),
         str(root / 'userspace/zygisk/core/src/runtime_log.cpp'),
         '-o', str(child_fast_path_bin))

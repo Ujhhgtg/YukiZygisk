@@ -45,20 +45,20 @@ endif()
 
 # Each Core owns private YukiConnector, YukiLinker, YukiPLT and YukiIhook state until retirement.
 set(YUKICONNECTOR_LIBRARY_TYPE STATIC CACHE STRING "" FORCE)
+set(YUKIPLT_EMBEDDED ON)
 set(YUKICONNECTOR_WITH_LINKER ON CACHE STRING "" FORCE)
 set(YUKICONNECTOR_WITH_PLT ON CACHE STRING "" FORCE)
 set(YUKICONNECTOR_WITH_IHOOK ON CACHE STRING "" FORCE)
 set(YUKICONNECTOR_BUILD_LINKER_BOOTSTRAP ON CACHE BOOL "" FORCE)
 set(YUKICONNECTOR_LTO ON CACHE BOOL "" FORCE)
 set(YUKICONNECTOR_STEALTH_EMBED ON CACHE BOOL "" FORCE)
+set(YUKICONNECTOR_IHOOK_SYMBOL_RESOLVER ON CACHE STRING "" FORCE)
+set(YUKICONNECTOR_IHOOK_DEBUGDATA_XZ ON CACHE STRING "" FORCE)
 set(YUKICONNECTOR_SYSTEM_PHDR_ITERATOR "core_system_iterate_phdr" CACHE STRING "" FORCE)
 if(NOT DEFINED ANDROID_ABI)
     set(ANDROID_ABI "${CMAKE_ANDROID_ARCH_ABI}")
 endif()
 add_subdirectory(../third_party/yukiconnector ${CMAKE_BINARY_DIR}/yukiconnector EXCLUDE_FROM_ALL)
-set_source_files_properties(src/core.cpp src/hook.cpp src/hyos_runtime.cpp
-    src/yukizncore.cpp src/process_maps.cpp src/linker_runtime.cpp
-    src/native_bionic.cpp src/exit_cleanup.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
 
 add_library(zygisk SHARED
     ../endpoint.cpp
@@ -132,9 +132,6 @@ add_library(yukizncore SHARED
     src/linker_runtime.cpp
     src/self_unmap.S
     src/solist.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xz-embedded/xz_dec_lzma2.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xz-embedded/xz_dec_stream.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xz-embedded/xz_dec_bcj.c
 )
 set_target_properties(yukizncore PROPERTIES
     PREFIX "lib"
@@ -144,7 +141,6 @@ target_include_directories(yukizncore PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
     ${CMAKE_CURRENT_SOURCE_DIR}/../daemon
-    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xz-embedded
     ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 target_compile_options(yukizncore PRIVATE
     "$<$<NOT:$<CONFIG:Debug>>:-Oz>"
@@ -154,11 +150,6 @@ target_compile_options(yukizncore PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-c++-static-destructors>)
-target_compile_definitions(yukizncore PRIVATE
-    XZ_DEC_DYNALLOC=1
-    XZ_DEC_ANY_CHECK=1
-    XZ_INTERNAL_CRC32=1
-    NOINLINE=noinline_for_stack)
 target_link_libraries(yukizncore PRIVATE dl YukiConnector::yukiconnector)
 add_dependencies(yukizncore yukilinker_bootstrap)
 target_link_options(yukizncore PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/yukizncore.map" -Wl,--wrap=dl_iterate_phdr -Wl,--wrap=dl_unwind_find_exidx -Wl,--gc-sections -Wl,--strip-all
@@ -169,6 +160,23 @@ target_link_options(yukizncore PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/yuk
                     "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Oz>"
                     "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-flto=full>"
                     "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--icf=safe>")
+
+# Keep exception metadata and direct external calls outside business-code LTO.
+add_library(module_exceptions OBJECT src/module_exceptions.cpp)
+set_target_properties(module_exceptions PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    INTERPROCEDURAL_OPTIMIZATION FALSE)
+target_compile_options(module_exceptions PRIVATE
+    "$<$<NOT:$<CONFIG:Debug>>:-Oz>"
+    -fexceptions -fno-rtti -fno-lto -fvisibility=hidden
+    -ffunction-sections -fdata-sections -fno-stack-protector
+    -fno-c++-static-destructors)
+
+foreach(core_target IN ITEMS zygisk yukizncore)
+    target_sources(${core_target} PRIVATE $<TARGET_OBJECTS:module_exceptions>)
+    target_compile_options(${core_target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/src/no_exceptions.hpp>")
+endforeach()
 
 # Publish a stripped SDK bootstrap beside both Core artifacts.
 set_target_properties(yukilinker_bootstrap PROPERTIES

@@ -14,14 +14,15 @@ Current state:
 - `feature/tango.c` retains the translated ARM32 bootstrap, and
   `feature/zygote_exit.c` retains generation-bound exit diagnostics.
 - `core/module.c` provides an independent module entry/exit path.
-- `core/bootstrap.c` queues `prctl` control-session requests into process
+- `core/bootstrap.c` queues `reboot` control-session requests into process
   context. It performs no image reads or hashing in the kprobe callback.
 - `core/auth.c` authenticates the compiled Viola image before business hooks,
   checks the signed core catalog, and owns process/mm/generation-bound roles.
   A frozen approved file is required for each daemon exec transition. The main
   daemon delegates a separate limited session for the existing 32-bit path.
 - `core/control.c` exposes the YukiZygisk `YZ_IOCTL_*` UAPI through anonymous
-  FDs. Root query/reload access cannot initialize a daemon or mutate runtime
+  FDs opened only by Viola-authenticated `bin/viola` or `bin/yzctl` callers.
+  Control query/reload access cannot initialize a daemon or mutate runtime
   targets. Queued mutations carry the original authorization generation and
   target mm; owner exit/exec revokes authority independently of FD lifetime.
 - Self-owned loader/core/native payloads are checked from their actual staging
@@ -76,11 +77,22 @@ Build shape:
 ./build.sh kernel --all-kmis
 ```
 
-The default single target is pinned by `.ddk-version`; KMI-tagged outputs are
-written under `build/out/lkm/`.
+The build scripts and CI use DDK container release `20261202` by default.
+In DDK local mode, use the bare KMI names for the compiler mapping and
+kernel directories, including the generation suffix on 6.18. The default
+single target is pinned by `.ddk-version`. KMI-tagged outputs go to
+`build/out/lkm/`.
+
+Android 17 on 6.18 has two incompatible kernel layouts. The installer and
+Viola select `android17-6.18-kg5` for generations 0 through 5 and
+`android17-6.18-kg6` for later or unknown generations. Only a complete
+decimal field after `android17-` identifies a generation. For example,
+`6.18.21-android17-5-4k` selects kg5 and `6.18.65-android17-4k` selects kg6.
+Reinstall the package when changing generations because installation keeps
+only the selected module.
 
 The build first prepares `build/viola` and the final stripped Viola digest.
-Direct kernel builds must provide `VIOLA_KMI_ID` (1 through 7 in the build
+Direct kernel builds must provide `VIOLA_KMI_ID` (1 through 9 in the build
 script's target order); `VIOLA_BUILD_DIR` defaults to the sibling
 `build/viola`. Both the image identity and expected loader digest are preserved
 as ELF notes and checked by the package signer. See the top-level README for

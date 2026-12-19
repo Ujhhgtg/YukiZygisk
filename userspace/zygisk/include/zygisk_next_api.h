@@ -39,12 +39,16 @@ struct ZygiskNextAPI {
                  void **original);
   int (*inlineHook)(void *target, void *addr, void **original);
   int (*inlineUnhook)(void *target);
+  // Resolves loader-owned images, including the process-lifetime linker.
+  // An unmatched address retries path. Plain file mappings return ENOENT.
   struct ZnSymbolResolver *(*newSymbolResolver)(const char *path,
                                                 void *base_addr);
   void (*freeSymbolResolver)(struct ZnSymbolResolver *resolver);
   void *(*getBaseAddress)(struct ZnSymbolResolver *resolver);
   void *(*symbolLookup)(struct ZnSymbolResolver *resolver, const char *name,
                         bool prefix, size_t *size);
+  // false stops normally. A caught C++ exception stops with errno=ECANCELED.
+  // Otherwise errno is unchanged by the host; callbacks may still modify it.
   void (*forEachSymbols)(struct ZnSymbolResolver *resolver,
                          bool (*callback)(const char *name, void *addr,
                                           size_t size, void *data),
@@ -76,6 +80,7 @@ struct ZygiskNextHyosModule {
 struct ZygiskNextRuntime {
   enum ZygiskNextRuntimeType type;
   int api_version;
+  // Register during onModuleLoaded; failed initialization discards the entry.
   int (*registerModule)(const void *module);
 };
 
