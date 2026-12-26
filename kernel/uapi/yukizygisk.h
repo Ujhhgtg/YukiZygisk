@@ -190,8 +190,9 @@ struct yz_endpoint_fd_cmd {
 };
 
 #define YZ_CHILD_SNAPSHOT_OFFSET 128U
-#define YZ_CHILD_SNAPSHOT_VERSION 2U
+#define YZ_CHILD_SNAPSHOT_VERSION 3U
 #define YZ_UID_POLICY_SNAP_MAX 480U
+#define YZ_ZYGOTE_VARIANT_MAX 4
 
 #define YZ_SNAP_F_VALID (1U << 0)
 #define YZ_SNAP_F_POLICY_COMPLETE (1U << 1)
@@ -224,9 +225,9 @@ struct yz_child_snapshot {
 	__u32 total_modules;
 	__aligned_u64 catalog_cookie;
 	__aligned_u64 suspended_mask_low64;
-	__aligned_u64 reported_success_mask_low64;
-	__u32 reported_zygote_generation;
-	__u32 clean_mnt_ns_generation;
+	__aligned_u64 reported_success_masks_low64[YZ_ZYGOTE_VARIANT_MAX];
+	__u32 reported_zygote_generations[YZ_ZYGOTE_VARIANT_MAX];
+	__u32 clean_mnt_ns_generations[YZ_ZYGOTE_VARIANT_MAX];
 	__u32 manager_appid;
 	__u32 entry_count;
 	__u32 prctl_option;
@@ -248,16 +249,28 @@ struct yz_child_snapshot_publish_cmd {
 	__u32 total_modules;
 	__aligned_u64 catalog_cookie;
 	__aligned_u64 suspended_mask_low64;
-	__aligned_u64 reported_success_mask_low64;
-	__u32 reported_zygote_generation;
+	__aligned_u64 reported_success_masks_low64[YZ_ZYGOTE_VARIANT_MAX];
+	__u32 reported_zygote_generations[YZ_ZYGOTE_VARIANT_MAX];
 	__u32 manager_appid;
+	__u32 reserved;
 };
 
 #define YZ_PRCTL_SUBOP_INSTALL_CLEAN_MNT_NS 1U
 #define YZ_PRCTL_SUBOP_QUERY_UID_FLAGS 2U
 #define YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE 3U
 #define YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA 4U
+#define YZ_PRCTL_SUBOP_IOAC_GUARD 5U
 #define YZ_PRCTL_UID_FLAGS_TAG 0x100U
+
+#define YZ_IOAC_GUARD_SAVE 1U
+#define YZ_IOAC_GUARD_RESTORE 2U
+#define YZ_IOAC_GUARD_DISCARD 3U
+
+struct yz_prctl_ioac_cmd {
+	__aligned_u64 endpoint_addr;
+	__u32 action;
+	__u32 reserved;
+};
 
 #define YZ_REMAP_MADV_HUGEPAGE (1U << 0)
 #define YZ_REMAP_MADV_NOHUGEPAGE (1U << 1)
@@ -404,7 +417,7 @@ struct yz_native_load_policy_cmd {
 
 #define YZ_IOCTL_GET_SAFEMODE _IOC(_IOC_READ, YZ_IOCTL_MAGIC, 60, 0)
 /* Authenticated admin: primary/secondary Zygotes have been deliberately stopped. */
-#define YZ_IOCTL_PREPARE_ANDROID_RESTART _IO(YZ_IOCTL_MAGIC, 99)
+#define YZ_IOCTL_PREPARE_ANDROID_RESTART _IO(YZ_IOCTL_MAGIC, 240)
 
 #define YZ_ZYGOTE_NAME_MAX 64
 #define YZ_ZYGOTE_CRASH_THRESHOLD 3
@@ -473,8 +486,6 @@ struct yz_policy_cache_cmd {
 	__s32 fd;
 	__u32 reserved;
 };
-
-#define YZ_ZYGOTE_VARIANT_MAX 4
 
 struct yz_zygote_variant {
 	__u32 pid;

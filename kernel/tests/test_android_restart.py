@@ -12,14 +12,26 @@ begin = source.index("struct yz_zygote_guard {")
 end = source.index("int yz_safemode_get_status(")
 fixture = r'''
 #include <assert.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <errno.h>
 #include "uapi/yukizygisk.h"
+_Static_assert(_IOC_NR(YZ_IOCTL_PREPARE_ANDROID_RESTART) !=
+               _IOC_NR(YZ_IOCTL_SET_CLEAN_MNT_NS), "duplicate restart ioctl number");
+typedef uint8_t u8;
 typedef uint32_t u32;
-typedef int pid_t;
-struct task_struct { int tgid, exit_state; } process;
+typedef uint64_t u64;
+#define U64_MAX UINT64_MAX
+#define NSEC_PER_SEC 1000000000ULL
+static u64 now_ns = 1000 * NSEC_PER_SEC;
+static u64 ktime_get_boottime_ns(void) { return now_ns; }
+struct task_struct {
+    int tgid, exit_state;
+    u64 start_boottime;
+    struct task_struct *group_leader;
+} process = { .start_boottime = 1, .group_leader = &process };
 static struct task_struct *current = &process;
 static int live_pid;
 static int find_vpid(int pid) { return pid; }
@@ -51,6 +63,10 @@ int main(void) {
         assert(!yz_safemode_should_skip("zygote"));
         current->tgid = 200 + restart;
         assert(!yz_safemode_should_skip("zygote_secondary"));
+        current->tgid = 400 + restart;
+        assert(!yz_safemode_should_skip("zygote64"));
+        current->tgid = 500 + restart;
+        assert(!yz_safemode_should_skip("zygote32"));
         assert(yz_safemode_prepare_android_restart() == 0);
     }
     current->tgid = 300;
@@ -58,18 +74,28 @@ int main(void) {
     live_pid = 300;
     assert(yz_safemode_prepare_android_restart() == -EBUSY);
     assert(yz_zygote_guards[0].last_pid == 300);
+    // A recycled PID with a different start time belongs to another task.
+    current->start_boottime++;
+    assert(!yz_safemode_prepare_android_restart());
     live_pid = 0;
+    assert(!yz_safemode_should_skip("zygote"));
     current->tgid = 301; // An unacknowledged restart remains counted.
     assert(!yz_safemode_should_skip("zygote"));
     assert(yz_zygote_guards[0].zygote_crashes == 1);
+    yz_safemode_note_exit("zygote", 301, current->start_boottime,
+                          YZ_RUNTIME_STATE_INJECTED, 0, NSEC_PER_SEC);
     assert(!yz_safemode_prepare_android_restart());
     assert(yz_zygote_guards[0].zygote_crashes == 1);
     current->tgid = 302;
     assert(!yz_safemode_should_skip("zygote"));
     assert(yz_zygote_guards[0].zygote_crashes == 1);
+    now_ns += YZ_ZYGOTE_CRASH_WINDOW_NS + 1;
     current->tgid = 303;
     assert(!yz_safemode_should_skip("zygote"));
+    assert(yz_zygote_guards[0].zygote_crashes == 1);
     current->tgid = 304;
+    assert(!yz_safemode_should_skip("zygote"));
+    current->tgid = 305;
     assert(yz_safemode_should_skip("zygote"));
     assert(yz_safemode_is_active());
     assert(yz_safemode_prepare_android_restart() == -EPERM);

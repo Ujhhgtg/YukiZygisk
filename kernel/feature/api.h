@@ -64,6 +64,7 @@ int yz_runtime_query(struct yz_runtime_record *entries, u32 capacity,
 		     struct yz_runtime_query_cmd *query);
 int yz_runtime_report(const struct yz_runtime_report_cmd *report);
 bool yz_runtime_is_native(pid_t pid, u64 start_boottime);
+bool yz_runtime_is_zygote(pid_t pid, u64 start_boottime);
 u8 yz_runtime_task_abi(struct task_struct *task);
 u8 yz_runtime_report_abi(u32 pid, u32 generation);
 
@@ -79,7 +80,8 @@ int yz_endpoint_register(void __user *arg);
 int yz_endpoint_unregister(void __user *arg);
 int yz_endpoint_publish_snapshot(void __user *arg);
 void yz_endpoint_refresh_policy(void);
-void yz_endpoint_set_clean_mnt_ns_gen(u32 abi, u32 generation);
+void yz_endpoint_set_clean_mnt_ns_gens(u32 abi, const u32 *generations,
+				       u32 count);
 void yz_endpoint_set_prctl_auth(u32 option, u64 cookie);
 bool yz_endpoint_verify_vma_locked(struct mm_struct *mm, u32 abi,
 				   u64 endpoint_addr);

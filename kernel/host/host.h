@@ -49,6 +49,7 @@ const struct cred *yz_host_override_creds(void);
 void yz_host_revert_creds(const struct cred *old_cred);
 
 bool yz_host_is_zygote(const struct cred *cred);
+bool yz_host_is_zygote_next(const struct cred *cred);
 void yz_host_get_root_status(struct yz_host_root_status *status);
 bool yz_host_policy_uses_fallback(void);
 bool yz_host_policy_cache_ready(void);
@@ -73,6 +74,7 @@ int yz_host_umount_pid(pid_t pid);
 int yz_host_set_clean_mnt_ns(u8 abi, u32 generation, struct file *file);
 int yz_host_install_clean_mnt_ns(u8 abi, pid_t pid, u32 generation,
 				 u64 user_status_ptr);
+void yz_host_mount_release_task(struct task_struct *task);
 int yz_host_mount_init(void);
 void yz_host_mount_exit(void);
 

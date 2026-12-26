@@ -63,7 +63,7 @@ endforeach()
 add_library(integration_exception SHARED exception_module.cpp)
 target_include_directories(integration_exception PRIVATE ../../include)
 target_compile_options(integration_exception PRIVATE -UNDEBUG -fexceptions -fno-rtti -fno-lto)
-target_link_options(integration_exception PRIVATE -Wl,-Bsymbolic-functions -Wl,--exclude-libs,ALL)
+target_link_options(integration_exception PRIVATE -Wl,-Bsymbolic-functions -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384)
 
 get_target_property(ordinary_sources zygisk SOURCES)
 set(driver_sources ordinary_core.cpp ordinary_hooks.cpp exit_cleanup_bionic.cpp)
@@ -80,31 +80,30 @@ foreach(source IN LISTS ordinary_sources)
 endforeach()
 add_library(integration_ordinary_core SHARED ${driver_sources})
 target_compile_definitions(integration_ordinary_core PRIVATE
+    YUKIZYGISK_RUNTIME_LOG=1
     YUKIZYGISK_LOG_SOURCE=1)
-if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
-    target_compile_definitions(integration_ordinary_core PRIVATE YUKIZYGISK_RUNTIME_LOG=1)
-endif()
 target_include_directories(integration_ordinary_core PRIVATE ${ROOT} ${CORE} ../../include)
 target_compile_options(integration_ordinary_core PRIVATE -UNDEBUG -fno-exceptions -fno-rtti
     -fvisibility=hidden -fno-stack-protector -fno-c++-static-destructors)
-target_link_libraries(integration_ordinary_core PRIVATE YukiConnector::yukiconnector dl)
+target_link_libraries(integration_ordinary_core PRIVATE YukiConnector::yukiconnector YukiConnector::linker_anonymous_core dl)
 target_link_options(integration_ordinary_core PRIVATE -Wl,-Bsymbolic-functions
     -Wl,--wrap=yz_patch_text_checked
     -Wl,--wrap=yz_log
     -Wl,--exclude-libs,ALL -Wl,-z,now -Wl,-z,defs -Wl,-z,max-page-size=16384
-    -Wl,--wrap=pthread_key_create -Wl,--wrap=pthread_key_delete -Wl,--wrap=fork
-    -Wl,--wrap=dl_iterate_phdr -Wl,--wrap=dl_unwind_find_exidx)
+    -Wl,--wrap=fork)
 
 add_executable(handoff_bionic handoff_bionic.cpp registers.S)
 target_include_directories(handoff_bionic PRIVATE
     ${ROOT}
     $<TARGET_PROPERTY:YukiConnector::yukiconnector,INTERFACE_INCLUDE_DIRECTORIES>)
 target_compile_options(handoff_bionic PRIVATE -UNDEBUG)
+target_link_options(handoff_bionic PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(handoff_bionic PRIVATE dl)
 
 add_executable(native_phdr native_phdr.cpp)
 target_include_directories(native_phdr PRIVATE ${ROOT})
 target_compile_options(native_phdr PRIVATE -UNDEBUG)
+target_link_options(native_phdr PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(native_phdr PRIVATE dl)
 add_dependencies(native_phdr integration_dependency)
 

@@ -23,11 +23,11 @@
 #include "native_modules.hpp"
 #include "root_policy.hpp"
 #include "uapi/yukizygisk.h"
-#include "userspace/zygisk/daemon_state.hpp"
-#include "userspace/zygisk/load_policy.hpp"
-#include "userspace/zygisk/late_load.hpp"
-#include "userspace/zygisk/settings.hpp"
 #include "userspace/common/runtime_guard.h"
+#include "userspace/zygisk/daemon_state.hpp"
+#include "userspace/zygisk/late_load.hpp"
+#include "userspace/zygisk/load_policy.hpp"
+#include "userspace/zygisk/settings.hpp"
 #include "viola_build.h"
 
 #include "json.hpp"
@@ -37,17 +37,24 @@
 #include <inttypes.h>
 #include <linux/netlink.h>
 #include <poll.h>
+#include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/system_properties.h>
+#include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#if defined(__aarch64__) || defined(__arm__)
+#include <asm/ptrace.h>
+#endif
 
 #include <android/dlext.h>
 #include <dlfcn.h>
@@ -62,6 +69,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits.h>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -524,7 +532,8 @@ pid_t spawn_compat_daemon() {
   // An interrupted activation may leave daemon64 alive. Guard a later compat
   // retry too, without imposing the stop requirement on ordinary recovery.
   int guarded = !guard.enabled && yukizygisk::late_load::activation_pending()
-      ? yz_runtime_guard_capture(&guard, yz_runtime_property) : 0;
+                    ? yz_runtime_guard_capture(&guard, yz_runtime_property)
+                    : 0;
   if (!guarded)
     guarded = yz_runtime_guard_check(&guard, yz_runtime_property);
   if (guarded) {
@@ -575,7 +584,9 @@ pid_t spawn_compat_daemon() {
   yz_runtime_guard_format(&guard, guard_text);
   std::string guard_env = std::string(YZ_RUNTIME_GUARD_ENV "=") + guard_text;
   char *env[] = {const_cast<char *>("PATH=/system/bin:/system/xbin"),
-                 module_env.data(), modules_env.data(), config_env.data(),
+                 module_env.data(),
+                 modules_env.data(),
+                 config_env.data(),
                  guard.enabled ? guard_env.data() : nullptr,
                  nullptr};
   const pid_t parent_pid = getpid();
@@ -905,9 +916,9 @@ void sync_crash_monitor_modules() {
 
 std::vector<yukizygisk::catalog::Entry> scan_catalog() {
   const auto modules = scan_modules();
-  std::vector<NativeModule> scanned =
-      g_native_modules_disabled ? std::vector<NativeModule>{}
-                                : scan_native_modules();
+  std::vector<NativeModule> scanned = g_native_modules_disabled
+                                          ? std::vector<NativeModule>{}
+                                          : scan_native_modules();
   std::vector<yukizygisk::catalog::Entry> entries;
   for (const auto &module : modules) {
     yukizygisk::catalog::Entry entry;
@@ -1571,11 +1582,290 @@ bool close_companion_descriptors(int ctrl, int library) {
   return closedir(directory) == 0 && ok;
 }
 
+using set_16kb_appcompat_fn = void (*)(bool);
+
+set_16kb_appcompat_fn resolve_linker_16kb_appcompat() noexcept {
+  const auto base = static_cast<uintptr_t>(getauxval(AT_BASE));
+  if (base == 0)
+    return nullptr;
+  const auto *eh = reinterpret_cast<const ElfW(Ehdr) *>(base);
+  if (std::memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
+      eh->e_ident[EI_CLASS] !=
+          (sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32) ||
+      eh->e_ident[EI_DATA] != ELFDATA2LSB || eh->e_type != ET_DYN ||
+      eh->e_phentsize != sizeof(ElfW(Phdr)) || eh->e_phnum == 0 ||
+      eh->e_phnum > 64)
+    return nullptr;
+  const size_t ph_bytes = static_cast<size_t>(eh->e_phnum) * sizeof(ElfW(Phdr));
+  if (eh->e_phoff < sizeof(ElfW(Ehdr)) ||
+      eh->e_phoff >
+          static_cast<ElfW(Off)>(std::numeric_limits<uintptr_t>::max()) ||
+      static_cast<uintptr_t>(eh->e_phoff) >
+          std::numeric_limits<uintptr_t>::max() - base ||
+      ph_bytes > std::numeric_limits<uintptr_t>::max() -
+                     (base + static_cast<uintptr_t>(eh->e_phoff)))
+    return nullptr;
+  const auto *ph = reinterpret_cast<const ElfW(Phdr) *>(
+      base + static_cast<uintptr_t>(eh->e_phoff));
+  uintptr_t load_bias = 0;
+  bool have_bias = false;
+  for (ElfW(Half) i = 0; i < eh->e_phnum; ++i) {
+    if (ph[i].p_type == PT_LOAD && !have_bias && ph[i].p_offset == 0) {
+      if (base < static_cast<uintptr_t>(ph[i].p_vaddr))
+        return nullptr;
+      load_bias = base - static_cast<uintptr_t>(ph[i].p_vaddr);
+      have_bias = true;
+    }
+  }
+  if (!have_bias)
+    return nullptr;
+
+  const auto add_checked = [](uintptr_t lhs, uintptr_t rhs,
+                              uintptr_t &out) noexcept -> bool {
+    if (rhs > std::numeric_limits<uintptr_t>::max() - lhs)
+      return false;
+    out = lhs + rhs;
+    return true;
+  };
+
+  const auto in_segment = [&](uintptr_t addr, size_t len,
+                              ElfW(Word) req_flags) noexcept -> bool {
+    for (ElfW(Half) i = 0; i < eh->e_phnum; ++i) {
+      if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & req_flags) != req_flags ||
+          ph[i].p_memsz == 0)
+        continue;
+      uintptr_t start = 0;
+      if (!add_checked(load_bias, static_cast<uintptr_t>(ph[i].p_vaddr), start))
+        continue;
+      const auto memsz = static_cast<size_t>(ph[i].p_memsz);
+      if (addr >= start && addr - start <= memsz &&
+          len <= memsz - (addr - start))
+        return true;
+    }
+    return false;
+  };
+
+  const ElfW(Dyn) *dyn = nullptr;
+  size_t dyn_count = 0;
+  for (ElfW(Half) i = 0; i < eh->e_phnum; ++i) {
+    if (ph[i].p_type == PT_DYNAMIC) {
+      uintptr_t dyn_addr = 0;
+      if (!add_checked(load_bias, static_cast<uintptr_t>(ph[i].p_vaddr),
+                       dyn_addr))
+        return nullptr;
+      const auto filesz = static_cast<size_t>(ph[i].p_filesz);
+      if (filesz < sizeof(ElfW(Dyn)) || !in_segment(dyn_addr, filesz, PF_R))
+        return nullptr;
+      dyn = reinterpret_cast<const ElfW(Dyn) *>(dyn_addr);
+      dyn_count = filesz / sizeof(ElfW(Dyn));
+      break;
+    }
+  }
+  if (dyn == nullptr)
+    return nullptr;
+
+  const auto resolve_ptr = [&](ElfW(Addr) val) noexcept -> uintptr_t {
+    const auto raw = static_cast<uintptr_t>(val);
+    if (raw == 0)
+      return 0;
+    uintptr_t cand = 0;
+    if (add_checked(load_bias, raw, cand) && in_segment(cand, 1, PF_R))
+      return cand;
+    if (in_segment(raw, 1, PF_R))
+      return raw;
+    return 0;
+  };
+  uintptr_t symtab_addr = 0;
+  uintptr_t strtab_addr = 0;
+  uintptr_t gnu_hash_addr = 0;
+  uintptr_t sysv_hash_addr = 0;
+  size_t strsz = 0;
+  size_t syment = sizeof(ElfW(Sym));
+  for (size_t i = 0; i < dyn_count && dyn[i].d_tag != DT_NULL; ++i) {
+    switch (dyn[i].d_tag) {
+    case DT_SYMTAB:
+      symtab_addr = resolve_ptr(dyn[i].d_un.d_ptr);
+      break;
+    case DT_STRTAB:
+      strtab_addr = resolve_ptr(dyn[i].d_un.d_ptr);
+      break;
+    case DT_STRSZ:
+      strsz = static_cast<size_t>(dyn[i].d_un.d_val);
+      break;
+    case DT_SYMENT:
+      syment = static_cast<size_t>(dyn[i].d_un.d_val);
+      break;
+    case DT_GNU_HASH:
+      gnu_hash_addr = resolve_ptr(dyn[i].d_un.d_ptr);
+      break;
+    case DT_HASH:
+      sysv_hash_addr = resolve_ptr(dyn[i].d_un.d_ptr);
+      break;
+    default:
+      break;
+    }
+  }
+  if (symtab_addr == 0 || strtab_addr == 0 || strsz == 0 ||
+      syment != sizeof(ElfW(Sym)) || !in_segment(strtab_addr, strsz, PF_R))
+    return nullptr;
+
+  constexpr char kTarget[] = "__loader_android_set_16kb_appcompat_mode";
+  const auto *syms = reinterpret_cast<const ElfW(Sym) *>(symtab_addr);
+  const auto *strs = reinterpret_cast<const char *>(strtab_addr);
+  const auto check_sym = [&](uint32_t idx) noexcept -> set_16kb_appcompat_fn {
+    if (static_cast<size_t>(idx) >
+        std::numeric_limits<size_t>::max() / sizeof(ElfW(Sym)))
+      return nullptr;
+    uintptr_t sym_entry = 0;
+    if (!add_checked(symtab_addr, static_cast<size_t>(idx) * sizeof(ElfW(Sym)),
+                     sym_entry) ||
+        !in_segment(sym_entry, sizeof(ElfW(Sym)), PF_R))
+      return nullptr;
+    const ElfW(Sym) &s = syms[idx];
+    if (s.st_shndx == SHN_UNDEF || s.st_value == 0 || s.st_name >= strsz)
+      return nullptr;
+#if defined(__LP64__)
+    const unsigned type = ELF64_ST_TYPE(s.st_info);
+#else
+    const unsigned type = ELF32_ST_TYPE(s.st_info);
+#endif
+    if (type != STT_FUNC)
+      return nullptr;
+    if (strsz - s.st_name < sizeof(kTarget) ||
+        std::memcmp(strs + s.st_name, kTarget, sizeof(kTarget)) != 0)
+      return nullptr;
+    uintptr_t fn_addr = 0;
+    if (!add_checked(load_bias, static_cast<uintptr_t>(s.st_value), fn_addr))
+      return nullptr;
+    const uintptr_t code_addr = fn_addr & ~uintptr_t{1};
+    if (!in_segment(code_addr, sizeof(uint16_t), PF_X))
+      return nullptr;
+    return reinterpret_cast<set_16kb_appcompat_fn>(fn_addr);
+  };
+
+  if (gnu_hash_addr != 0 && in_segment(gnu_hash_addr, 16, PF_R)) {
+    const auto *gh = reinterpret_cast<const uint32_t *>(gnu_hash_addr);
+    const uint32_t nbuckets = gh[0];
+    const uint32_t symoffset = gh[1];
+    const uint32_t bloom_size = gh[2];
+    if (nbuckets > 0 &&
+        static_cast<size_t>(bloom_size) <=
+            std::numeric_limits<size_t>::max() / sizeof(ElfW(Addr)) &&
+        static_cast<size_t>(nbuckets) <=
+            std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
+      const size_t bloom_bytes =
+          static_cast<size_t>(bloom_size) * sizeof(ElfW(Addr));
+      const size_t bucket_bytes =
+          static_cast<size_t>(nbuckets) * sizeof(uint32_t);
+      uintptr_t buckets_addr = 0;
+      uintptr_t chains_addr = 0;
+      if (add_checked(gnu_hash_addr, 16, buckets_addr) &&
+          add_checked(buckets_addr, bloom_bytes, buckets_addr) &&
+          add_checked(buckets_addr, bucket_bytes, chains_addr) &&
+          in_segment(buckets_addr, bucket_bytes, PF_R)) {
+        uint32_t h = 5381U;
+        for (size_t i = 0; i < sizeof(kTarget) - 1; ++i)
+          h = ((h << 5U) + h) + static_cast<unsigned char>(kTarget[i]);
+        const auto *buckets = reinterpret_cast<const uint32_t *>(buckets_addr);
+        uint32_t idx = buckets[h % nbuckets];
+        for (uint32_t steps = 0; idx != 0 && idx >= symoffset && steps < 4096U;
+             ++steps) {
+          const uint32_t rel = idx - symoffset;
+          if (static_cast<size_t>(rel) >
+              std::numeric_limits<size_t>::max() / sizeof(uint32_t))
+            break;
+          uintptr_t chain_entry = 0;
+          if (!add_checked(chains_addr,
+                           static_cast<size_t>(rel) * sizeof(uint32_t),
+                           chain_entry) ||
+              !in_segment(chain_entry, sizeof(uint32_t), PF_R))
+            break;
+          const uint32_t chain_val =
+              *reinterpret_cast<const uint32_t *>(chain_entry);
+          if ((chain_val | 1U) == (h | 1U)) {
+            if (auto fn = check_sym(idx))
+              return fn;
+          }
+          if ((chain_val & 1U) != 0 ||
+              idx == std::numeric_limits<uint32_t>::max())
+            break;
+          ++idx;
+        }
+      }
+    }
+  }
+
+  if (sysv_hash_addr != 0 && in_segment(sysv_hash_addr, 8, PF_R)) {
+    const auto *sh = reinterpret_cast<const uint32_t *>(sysv_hash_addr);
+    const uint32_t nchain = sh[1];
+    for (uint32_t idx = 1; idx < nchain && idx < 4096U; ++idx) {
+      if (auto fn = check_sym(idx))
+        return fn;
+    }
+  }
+  return nullptr;
+}
+
+bool fd_has_subpage_load_align(int fd, size_t page) noexcept {
+  if (fd < 0 || page <= 4096U)
+    return false;
+  ElfW(Ehdr) eh{};
+  if (TEMP_FAILURE_RETRY(pread64(fd, &eh, sizeof(eh), 0)) !=
+      static_cast<ssize_t>(sizeof(eh)))
+    return false;
+  if (std::memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+      eh.e_ident[EI_CLASS] != (sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32) ||
+      eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_type != ET_DYN ||
+      eh.e_phentsize != sizeof(ElfW(Phdr)) || eh.e_phnum == 0 ||
+      eh.e_phnum > 128)
+    return false;
+  ElfW(Phdr) phdrs[128];
+  const size_t ph_bytes = static_cast<size_t>(eh.e_phnum) * sizeof(ElfW(Phdr));
+  if (static_cast<uint64_t>(eh.e_phoff) >
+          static_cast<uint64_t>(std::numeric_limits<off64_t>::max()) ||
+      TEMP_FAILURE_RETRY(
+          pread64(fd, phdrs, ph_bytes, static_cast<off64_t>(eh.e_phoff))) !=
+          static_cast<ssize_t>(ph_bytes))
+    return false;
+  for (ElfW(Half) i = 0; i < eh.e_phnum; ++i) {
+    if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_align < page)
+      return true;
+  }
+  return false;
+}
+
 void *load_companion_library(const std::string &path, int fd) {
   android_dlextinfo extension{};
   extension.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
   extension.library_fd = fd;
+  const long sys_page = sysconf(_SC_PAGESIZE);
+  const size_t page = sys_page > 0 ? static_cast<size_t>(sys_page) : 4096U;
+  set_16kb_appcompat_fn set_appcompat = nullptr;
+  if (page > 4096U && fd_has_subpage_load_align(fd, page))
+    set_appcompat = resolve_linker_16kb_appcompat();
+  if (set_appcompat != nullptr)
+    set_appcompat(true);
+  dlerror();
   void *handle = android_dlopen_ext(path.c_str(), RTLD_NOW, &extension);
+  const char *err = handle == nullptr ? dlerror() : nullptr;
+  if (set_appcompat != nullptr) {
+    if (handle == nullptr)
+      set_appcompat(false);
+  } else if (handle == nullptr && page > 4096U && err != nullptr &&
+             std::strstr(err, "program alignment") != nullptr) {
+    if (auto retry_appcompat = resolve_linker_16kb_appcompat()) {
+      (void)lseek(fd, 0, SEEK_SET);
+      dlerror();
+      retry_appcompat(true);
+      handle = android_dlopen_ext(path.c_str(), RTLD_NOW, &extension);
+      err = handle == nullptr ? dlerror() : nullptr;
+      if (handle == nullptr)
+        retry_appcompat(false);
+    }
+  }
+  if (handle == nullptr)
+    DLOGE("companion dlopen failed for '%s': %s", path.c_str(),
+          err != nullptr ? err : "unknown");
   close(fd);
   return handle;
 }
@@ -2027,7 +2317,8 @@ struct CleanMountNsEntry {
 std::vector<CleanMountNsEntry> g_clean_ns_entries;
 
 uint32_t query_flags(uint32_t uid) {
-  uint32_t flags = yzpolicy::uid_is_manager(uid) ? zygiskd::kProcessIsManager : 0;
+  uint32_t flags =
+      yzpolicy::uid_is_manager(uid) ? zygiskd::kProcessIsManager : 0;
   if (g_yz_config.denylist_mode != 0 && yzhost::uid_should_umount(uid))
     flags |= 1u << 1;
   if (g_root_owner != YZ_ROOT_OWNER_UAPI_KERNELSU && uid == kAidWebviewZygote)
@@ -2035,10 +2326,17 @@ uint32_t query_flags(uint32_t uid) {
   return flags;
 }
 
+struct ReportedZygoteGeneration {
+  uint32_t generation = 0;
+  uint64_t success_mask_low64 = 0;
+  uint64_t last_seq = 0;
+};
+
 bool g_debug_child_log = false;
 bool g_endpoint_registered = false;
-uint32_t g_reported_zygote_generation = 0;
-uint64_t g_reported_success_mask_low64 = 0;
+std::array<ReportedZygoteGeneration, YZ_ZYGOTE_VARIANT_MAX>
+    g_reported_zygote_slots{};
+uint64_t g_reported_zygote_seq = 0;
 uint64_t g_reported_catalog_cookie = 0;
 yz_child_snapshot_publish_cmd g_last_published_snapshot{};
 bool g_snapshot_published = false;
@@ -2075,7 +2373,8 @@ void maybe_publish_child_snapshot(bool force = false) {
   const uint64_t cookie = g_catalog.frozen() ? current_catalog_cookie() : 0;
   if (cookie != g_reported_catalog_cookie) {
     g_reported_catalog_cookie = cookie;
-    g_reported_success_mask_low64 = 0;
+    for (auto &slot : g_reported_zygote_slots)
+      slot.success_mask_low64 = 0;
   }
   if (cookie != 0) {
     cmd.catalog_cookie = cookie;
@@ -2087,8 +2386,14 @@ void maybe_publish_child_snapshot(bool force = false) {
         cmd.suspended_mask_low64 |= (uint64_t{1} << i);
     }
   }
-  cmd.reported_zygote_generation = g_reported_zygote_generation;
-  cmd.reported_success_mask_low64 = g_reported_success_mask_low64;
+  size_t out_idx = 0;
+  for (const auto &slot : g_reported_zygote_slots) {
+    if (slot.generation == 0 || out_idx >= YZ_ZYGOTE_VARIANT_MAX)
+      continue;
+    cmd.reported_zygote_generations[out_idx] = slot.generation;
+    cmd.reported_success_masks_low64[out_idx] = slot.success_mask_low64;
+    ++out_idx;
+  }
   cmd.manager_appid = yzpolicy::current_manager_appid();
 
   if (!force && g_snapshot_published &&
@@ -2100,24 +2405,52 @@ void maybe_publish_child_snapshot(bool force = false) {
   }
 }
 
+ReportedZygoteGeneration &ensure_reported_zygote_slot(uint32_t generation) {
+  const uint64_t cookie = g_catalog.frozen() ? current_catalog_cookie() : 0;
+  if (cookie != g_reported_catalog_cookie) {
+    g_reported_catalog_cookie = cookie;
+    for (auto &slot : g_reported_zygote_slots)
+      slot.success_mask_low64 = 0;
+  }
+  ReportedZygoteGeneration *empty_or_oldest = g_reported_zygote_slots.data();
+  for (auto &slot : g_reported_zygote_slots) {
+    if (slot.generation == generation) {
+      slot.last_seq = ++g_reported_zygote_seq;
+      return slot;
+    }
+    if (empty_or_oldest->generation != 0 &&
+        (slot.generation == 0 || slot.last_seq < empty_or_oldest->last_seq))
+      empty_or_oldest = &slot;
+  }
+  empty_or_oldest->generation = generation;
+  empty_or_oldest->success_mask_low64 = 0;
+  empty_or_oldest->last_seq = ++g_reported_zygote_seq;
+  return *empty_or_oldest;
+}
+
+bool evict_reported_zygote_generation(uint32_t generation) {
+  if (generation == 0)
+    return false;
+  bool evicted = false;
+  for (auto &slot : g_reported_zygote_slots) {
+    if (slot.generation == generation) {
+      slot = {};
+      evicted = true;
+    }
+  }
+  return evicted;
+}
+
 void note_reported_zygote_module(uint32_t generation, const char *module_id,
                                  uint8_t state) {
   if (generation == 0 || module_id == nullptr ||
       state != YZ_RUNTIME_STATE_INJECTED)
     return;
-  if (generation != g_reported_zygote_generation) {
-    g_reported_zygote_generation = generation;
-    g_reported_success_mask_low64 = 0;
-  }
-  const uint64_t cookie = g_catalog.frozen() ? current_catalog_cookie() : 0;
-  if (cookie != g_reported_catalog_cookie) {
-    g_reported_catalog_cookie = cookie;
-    g_reported_success_mask_low64 = 0;
-  }
+  ReportedZygoteGeneration &slot = ensure_reported_zygote_slot(generation);
   const size_t limit = std::min<size_t>(g_modules.size(), 64);
   for (size_t i = 0; i < limit; ++i) {
     if (g_modules[i].name == module_id) {
-      g_reported_success_mask_low64 |= (uint64_t{1} << i);
+      slot.success_mask_low64 |= (uint64_t{1} << i);
       break;
     }
   }
@@ -2338,6 +2671,7 @@ bool ensure_clean_mount_ns(uint32_t generation) {
 void clear_clean_mount_ns(uint32_t generation) {
   if (generation == 0)
     return;
+  const bool evicted_reported = evict_reported_zygote_generation(generation);
   bool was_ready = false;
   for (const auto &entry : g_clean_ns_entries) {
     if (entry.generation == generation && entry.ready) {
@@ -2346,14 +2680,38 @@ void clear_clean_mount_ns(uint32_t generation) {
     }
   }
   drop_clean_ns_entry_local(generation);
-  if (!was_ready)
-    return;
+  if (was_ready) {
+    yz_clean_mnt_ns_cmd cmd{};
+    cmd.generation = generation;
+    cmd.fd = -1;
+    (void)yzhost::ctl(YZ_IOCTL_SET_CLEAN_MNT_NS, &cmd);
+    DLOGI("clean mnt_ns: cleared on zygote exit gen=%u", generation);
+  }
+  if (evicted_reported)
+    maybe_publish_child_snapshot();
+}
 
-  yz_clean_mnt_ns_cmd cmd{};
-  cmd.generation = generation;
-  cmd.fd = -1;
-  (void)yzhost::ctl(YZ_IOCTL_SET_CLEAN_MNT_NS, &cmd);
-  DLOGI("clean mnt_ns: cleared on zygote exit gen=%u", generation);
+std::string_view process_basename_view(std::string_view path) noexcept {
+  const size_t pos = path.find_last_of('/');
+  return pos == std::string_view::npos ? path : path.substr(pos + 1);
+}
+
+bool native_record_matches_module(const yz_runtime_record &record,
+                                  uint8_t target_type,
+                                  std::string_view target) noexcept {
+  const size_t target_len = strnlen(record.target, sizeof(record.target));
+  if (record.target_type == target_type &&
+      std::string_view(record.target, target_len) == target)
+    return true;
+  const size_t proc_len = strnlen(record.process, sizeof(record.process));
+  if (proc_len == 0)
+    return false;
+  const std::string_view proc(record.process, proc_len);
+  if (target_type == YZ_NATIVE_TARGET_PATH)
+    return proc == target;
+  if (target_type == YZ_NATIVE_TARGET_NAME)
+    return process_basename_view(proc) == target;
+  return false;
 }
 
 bool native_companion_peer_allowed(int client, uint32_t index) {
@@ -2372,11 +2730,9 @@ bool native_companion_peer_allowed(int client, uint32_t index) {
         record.kind != YZ_RUNTIME_KIND_NATIVE || record.abi != kRuntimeAbi ||
         record.module_id[0] != '\0' ||
         (record.state != YZ_RUNTIME_STATE_REDIRECTED &&
-         record.state != YZ_RUNTIME_STATE_INJECTED) ||
-        record.target_type != module.target_type)
+         record.state != YZ_RUNTIME_STATE_INJECTED))
       continue;
-    if (strncmp(record.target, module.target.c_str(), sizeof(record.target)) ==
-        0)
+    if (native_record_matches_module(record, module.target_type, module.target))
       return true;
   }
   return false;
@@ -2512,11 +2868,273 @@ bool bind_hyos_session_child(HyosControlSessionContext &context,
   return true;
 }
 
+struct QuiescePeersJob {
+  pid_t peer_pid;
+  int hold_fd;
+  std::vector<int32_t> tids;
+  zygiskd::QuiesceWorkerLease lease;
+};
+
+zygiskd::QuiesceWorkerGate g_quiesce_worker_gate{};
+
+bool task_belongs_to_tgid(pid_t pid, int32_t tid) {
+  if (pid <= 0 || tid <= 0)
+    return false;
+  char path[64];
+  const int n = snprintf(path, sizeof(path), "/proc/%d/task/%d",
+                         static_cast<int>(pid), static_cast<int>(tid));
+  if (n <= 0 || n >= static_cast<int>(sizeof(path)))
+    return false;
+  struct stat st{};
+  return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool read_ptraced_frame(pid_t tid, zygiskd::QuiescedPeerFrame &out) {
+  out = {};
+  out.tid = tid;
+#if defined(__aarch64__)
+  struct user_pt_regs regs{};
+  struct iovec iov{&regs, sizeof(regs)};
+  if (ptrace(PTRACE_GETREGSET, tid, reinterpret_cast<void *>(NT_PRSTATUS),
+             &iov) != 0 ||
+      iov.iov_len < sizeof(regs))
+    return false;
+  out.pc = regs.pc;
+  out.sp = regs.sp;
+  out.lr = regs.regs[30];
+  out.arch_flags = regs.pstate;
+  return true;
+#elif defined(__arm__)
+  struct pt_regs regs{};
+  struct iovec iov{&regs, sizeof(regs)};
+  if (ptrace(PTRACE_GETREGSET, tid, reinterpret_cast<void *>(NT_PRSTATUS),
+             &iov) != 0 ||
+      iov.iov_len < sizeof(regs))
+    return false;
+  out.pc = static_cast<uint64_t>(regs.ARM_pc & ~1UL);
+  out.sp = static_cast<uint64_t>(regs.ARM_sp);
+  out.lr = static_cast<uint64_t>(regs.ARM_lr & ~1UL);
+  out.arch_flags = static_cast<uint64_t>(regs.ARM_cpsr);
+  return true;
+#else
+  (void)tid;
+  return false;
+#endif
+}
+
+bool send_all_nosignal(int fd, const void *buf, size_t len) {
+  const auto *p = static_cast<const uint8_t *>(buf);
+  while (len > 0) {
+    const ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return false;
+    p += static_cast<size_t>(n);
+    len -= static_cast<size_t>(n);
+  }
+  return true;
+}
+
+void *quiesce_peers_worker(void *raw) {
+  auto *job = static_cast<QuiescePeersJob *>(raw);
+  const int hold_fd = job->hold_fd;
+  const pid_t peer_pid = job->peer_pid;
+  const timeval snd_tv{0, 500000};
+  (void)setsockopt(hold_fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+
+  auto fail_and_exit = [&]() -> void * {
+    const uint8_t ok = 0;
+    (void)send_all_nosignal(hold_fd, &ok, 1);
+    close(hold_fd);
+    delete job;
+    return nullptr;
+  };
+
+  if (peer_pid <= 0 || peer_pid == getpid() || job->tids.empty() ||
+      job->tids.size() > zygiskd::kQuiescePeersMax)
+    return fail_and_exit();
+  for (size_t i = 0; i < job->tids.size(); ++i) {
+    if (job->tids[i] <= 0)
+      return fail_and_exit();
+    for (size_t j = i + 1; j < job->tids.size(); ++j) {
+      if (job->tids[i] == job->tids[j])
+        return fail_and_exit();
+    }
+  }
+
+  struct AttachedPeer {
+    int32_t tid;
+    int saved_sig;
+  };
+  std::vector<AttachedPeer> attached;
+  attached.reserve(job->tids.size());
+  std::vector<zygiskd::QuiescedPeerFrame> frames(job->tids.size());
+  auto detach_all = [&]() {
+    for (auto it = attached.rbegin(); it != attached.rend(); ++it) {
+      (void)ptrace(
+          PTRACE_DETACH, it->tid, nullptr,
+          reinterpret_cast<void *>(static_cast<uintptr_t>(it->saved_sig)));
+    }
+    attached.clear();
+  };
+
+  bool ok = true;
+  for (size_t i = 0; i < job->tids.size(); ++i) {
+    const int32_t tid = job->tids[i];
+    if (!task_belongs_to_tgid(peer_pid, tid)) {
+      frames[i] = {tid, zygiskd::kQuiescedPeerFlagExited, 0, 0, 0, 0};
+      continue;
+    }
+    if (ptrace(PTRACE_SEIZE, tid, nullptr, nullptr) != 0) {
+      if (errno == ESRCH && !task_belongs_to_tgid(peer_pid, tid)) {
+        frames[i] = {tid, zygiskd::kQuiescedPeerFlagExited, 0, 0, 0, 0};
+        continue;
+      }
+      DLOGE("quiesce_peers: PTRACE_SEIZE failed pid=%d tid=%d errno=%d",
+            peer_pid, tid, errno);
+      ok = false;
+      break;
+    }
+    if (!task_belongs_to_tgid(peer_pid, tid)) {
+      (void)ptrace(PTRACE_DETACH, tid, nullptr, nullptr);
+      frames[i] = {tid, zygiskd::kQuiescedPeerFlagExited, 0, 0, 0, 0};
+      continue;
+    }
+    attached.push_back({tid, 0});
+    if (ptrace(PTRACE_INTERRUPT, tid, nullptr, nullptr) != 0) {
+      if (errno == ESRCH && !task_belongs_to_tgid(peer_pid, tid)) {
+        attached.pop_back();
+        frames[i] = {tid, zygiskd::kQuiescedPeerFlagExited, 0, 0, 0, 0};
+        continue;
+      }
+      DLOGE("quiesce_peers: PTRACE_INTERRUPT failed pid=%d tid=%d errno=%d",
+            peer_pid, tid, errno);
+      ok = false;
+      break;
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    bool settled = false;
+    while (!settled) {
+      int status = 0;
+      const pid_t r = wait4(tid, &status, __WALL | WNOHANG, nullptr);
+      if (r == tid) {
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+          attached.pop_back();
+          frames[i] = {tid, zygiskd::kQuiescedPeerFlagExited, 0, 0, 0, 0};
+          settled = true;
+          break;
+        }
+        if (WIFSTOPPED(status)) {
+          if ((status >> 16) != PTRACE_EVENT_STOP)
+            attached.back().saved_sig = WSTOPSIG(status);
+          if (!read_ptraced_frame(tid, frames[i])) {
+            DLOGE("quiesce_peers: GETREGSET failed pid=%d tid=%d errno=%d",
+                  peer_pid, tid, errno);
+            ok = false;
+          }
+          settled = true;
+          break;
+        }
+      } else if (r < 0 && errno != EINTR) {
+        DLOGE("quiesce_peers: wait4 failed pid=%d tid=%d errno=%d", peer_pid,
+              tid, errno);
+        ok = false;
+        break;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        DLOGE("quiesce_peers: wait4 timeout pid=%d tid=%d", peer_pid, tid);
+        ok = false;
+        break;
+      }
+      const timespec nap{0, 200000};
+      nanosleep(&nap, nullptr);
+    }
+    if (!ok)
+      break;
+  }
+
+  if (!ok) {
+    detach_all();
+    return fail_and_exit();
+  }
+
+  const uint8_t ok_byte = 1;
+  if (!send_all_nosignal(hold_fd, &ok_byte, 1) ||
+      !send_all_nosignal(hold_fd, frames.data(),
+                         frames.size() * sizeof(zygiskd::QuiescedPeerFrame))) {
+    detach_all();
+    close(hold_fd);
+    delete job;
+    return nullptr;
+  }
+
+  const auto hold_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  for (;;) {
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            hold_deadline - std::chrono::steady_clock::now());
+    if (remaining.count() <= 0)
+      break;
+    pollfd pfd{hold_fd, POLLIN, 0};
+    const int ready = poll(
+        &pfd, 1, static_cast<int>(std::max<int64_t>(1, remaining.count())));
+    if (ready < 0 && errno == EINTR)
+      continue;
+    if (ready > 0 && (pfd.revents & POLLIN) != 0) {
+      uint8_t cmd = 0;
+      (void)recv(hold_fd, &cmd, 1, MSG_DONTWAIT);
+    }
+    break;
+  }
+
+  detach_all();
+  const uint8_t ack = 1;
+  (void)send(hold_fd, &ack, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+  close(hold_fd);
+  delete job;
+  return nullptr;
+}
+
+void spawn_quiesce_peers_worker(pid_t peer_pid, int hold_fd,
+                                std::vector<int32_t> tids,
+                                zygiskd::QuiesceWorkerLease lease) {
+  auto *job = new (std::nothrow)
+      QuiescePeersJob{peer_pid, hold_fd, std::move(tids), std::move(lease)};
+  pthread_attr_t attr;
+  pthread_t thread;
+  if (job == nullptr || pthread_attr_init(&attr) != 0) {
+    const uint8_t ok = 0;
+    (void)send_all_nosignal(hold_fd, &ok, 1);
+    close(hold_fd);
+    delete job;
+    return;
+  }
+  (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  (void)pthread_attr_setstacksize(&attr, size_t{256} * size_t{1024});
+  const int rc = pthread_create(&thread, &attr, quiesce_peers_worker, job);
+  (void)pthread_attr_destroy(&attr);
+  if (rc != 0) {
+    const uint8_t ok = 0;
+    (void)send_all_nosignal(hold_fd, &ok, 1);
+    close(hold_fd);
+    delete job;
+  }
+}
+
 bool handle_hyos_control_session(HyosControlSessionContext &context) {
   const int session = context.session;
-  constexpr size_t kFrameCapacity = sizeof(uint8_t) + sizeof(uint64_t) +
-                                    sizeof(uint32_t) +
-                                    (size_t{2} * YZ_PATCH_TEXT_MAX);
+  constexpr size_t kPatchFrameCapacity = sizeof(uint8_t) + sizeof(uint64_t) +
+                                         sizeof(uint32_t) +
+                                         (size_t{2} * YZ_PATCH_TEXT_MAX);
+  constexpr size_t kQuiesceFrameCapacity =
+      sizeof(uint8_t) + sizeof(uint32_t) +
+      (size_t{zygiskd::kQuiescePeersMax} * sizeof(int32_t));
+  constexpr size_t kFrameCapacity = kPatchFrameCapacity > kQuiesceFrameCapacity
+                                        ? kPatchFrameCapacity
+                                        : kQuiesceFrameCapacity;
   uint8_t frame[kFrameCapacity];
   struct ucred credentials{};
   const ssize_t size =
@@ -2590,6 +3208,37 @@ bool handle_hyos_control_session(HyosControlSessionContext &context) {
                        : "<invalid>",
           ok ? 1U : 0U);
     return send_hyos_response(session, ok);
+  }
+  if (request == zygiskd::Request::QuiescePeers) {
+    constexpr size_t kHeaderSize = sizeof(uint8_t) + sizeof(uint32_t);
+    if (size < static_cast<ssize_t>(kHeaderSize))
+      return false;
+    uint32_t count = 0;
+    memcpy(&count, frame + sizeof(uint8_t), sizeof(count));
+    if (count == 0 || count > zygiskd::kQuiescePeersMax ||
+        size != static_cast<ssize_t>(kHeaderSize +
+                                     (size_t{count} * sizeof(int32_t))))
+      return send_fd_nonblocking(session, -1);
+    if (credentials.pid == getpid())
+      return send_fd_nonblocking(session, -1);
+    auto lease = g_quiesce_worker_gate.try_acquire(
+        static_cast<int32_t>(credentials.pid));
+    if (!lease)
+      return send_fd_nonblocking(session, -1);
+    std::vector<int32_t> tids(count);
+    memcpy(tids.data(), frame + kHeaderSize, count * sizeof(int32_t));
+    int pair[2]{-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+      return send_fd_nonblocking(session, -1);
+    const bool sent = send_fd_nonblocking(session, pair[1]);
+    close(pair[1]);
+    if (!sent) {
+      close(pair[0]);
+      return false;
+    }
+    spawn_quiesce_peers_worker(credentials.pid, pair[0], std::move(tids),
+                               std::move(lease));
+    return true;
   }
   return false;
 }
@@ -3073,6 +3722,42 @@ void handle_client(int client) {
     write_exact(client, &result, sizeof(result));
     break;
   }
+  case zygiskd::Request::QuiescePeers: {
+    uint32_t count = 0;
+    if (!read_client(&count, sizeof(count)) || count == 0 ||
+        count > zygiskd::kQuiescePeersMax) {
+      const uint8_t ok = 0;
+      write_exact(client, &ok, sizeof(ok));
+      break;
+    }
+    std::vector<int32_t> tids(count);
+    if (!read_client(tids.data(), count * sizeof(int32_t)))
+      break;
+    struct ucred cr{};
+    socklen_t crlen = sizeof(cr);
+    if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cr, &crlen) != 0 ||
+        cr.pid <= 0 || cr.pid == getpid()) {
+      const uint8_t ok = 0;
+      write_exact(client, &ok, sizeof(ok));
+      break;
+    }
+    auto lease =
+        g_quiesce_worker_gate.try_acquire(static_cast<int32_t>(cr.pid));
+    if (!lease) {
+      const uint8_t ok = 0;
+      write_exact(client, &ok, sizeof(ok));
+      break;
+    }
+    const int hold_fd = fcntl(client, F_DUPFD_CLOEXEC, 0);
+    if (hold_fd < 0) {
+      const uint8_t ok = 0;
+      write_exact(client, &ok, sizeof(ok));
+      break;
+    }
+    spawn_quiesce_peers_worker(cr.pid, hold_fd, std::move(tids),
+                               std::move(lease));
+    break;
+  }
   case zygiskd::Request::Log: {
     uint16_t len = 0;
     if (!read_client(&len, sizeof(len)) || len == 0 || len > 256)
@@ -3125,13 +3810,7 @@ void handle_client(int client) {
         cr.pid > 0)
       ok = report_runtime(cr.pid, YZ_RUNTIME_KIND_ZYGOTE, generation) ? 1 : 0;
     if (ok != 0 && generation != 0) {
-      const uint64_t cookie = g_catalog.frozen() ? current_catalog_cookie() : 0;
-      if (generation != g_reported_zygote_generation ||
-          cookie != g_reported_catalog_cookie) {
-        g_reported_zygote_generation = generation;
-        g_reported_catalog_cookie = cookie;
-        g_reported_success_mask_low64 = 0;
-      }
+      (void)ensure_reported_zygote_slot(generation);
       maybe_publish_child_snapshot();
 #if defined(__LP64__)
       schedule_description_check(std::chrono::seconds(1));
@@ -3640,6 +4319,8 @@ bool nl_receive_one(int fd) {
         if (nlh->nlmsg_len >= NLMSG_LENGTH(sizeof(yz_target_exit_event))) {
           yz_target_exit_event event{};
           memcpy(&event, ev, sizeof(event));
+          if (event.kind == YZ_RUNTIME_KIND_ZYGOTE && event.abi == kRuntimeAbi)
+            clear_clean_mount_ns(event.generation);
           if (!g_exit_history.enabled()) {
             if (g_legacy_native_exits.size() == YZ_EXIT_HISTORY_MAX)
               flush_legacy_native_exits();
@@ -3840,12 +4521,14 @@ int run_daemon() {
   yzhost::load_env();
 
   const char *guard_text = getenv(YZ_RUNTIME_GUARD_ENV);
-  int guarded = guard_text ? yz_runtime_guard_parse(&g_startup_guard, guard_text) : 0;
+  int guarded =
+      guard_text ? yz_runtime_guard_parse(&g_startup_guard, guard_text) : 0;
   unsetenv(YZ_RUNTIME_GUARD_ENV);
   if (!guarded)
     guarded = yz_runtime_guard_check(&g_startup_guard, yz_runtime_property);
   if (guarded) {
-    DLOGE("late-load runtime changed before daemon startup; activation deferred");
+    DLOGE(
+        "late-load runtime changed before daemon startup; activation deferred");
     notify_ready(ready_fd, false);
     return 1;
   }

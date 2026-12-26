@@ -3,11 +3,11 @@
  *
  * RegisterNatives installs a plain function pointer, so the wrapper never
  * passes through the inline-hook capture trampoline that records the caller
- * context. Each stub records the same context into g_yz_ret_ctx and then
- * tail-branches to the C++ wrapper, which lets yz_self_unmap_tail restore a
+ * context. Each stub records the same context into yukilinker_ret_ctx and then
+ * tail-branches to the C++ wrapper, which lets yukilinker_self_unmap_tail restore a
  * continuation outside the core before the anonymous mapping is released.
  *
- * The saved layout matches yz_self_unmap_tail:
+ * The saved layout matches yukilinker_self_unmap_tail:
  *   AArch64  x19-x28, x29, x30, sp, d8-d15
  *   ARM32    r4-r11, lr, sp, d8-d15
  */
@@ -25,8 +25,8 @@
     .type \name, %function
 \name:
     hint #34
-    adrp x16, g_yz_ret_ctx
-    add  x16, x16, :lo12:g_yz_ret_ctx
+    adrp x16, yukilinker_ret_ctx
+    add  x16, x16, :lo12:yukilinker_ret_ctx
     stp  x19, x20, [x16, #0]
     stp  x21, x22, [x16, #16]
     stp  x23, x24, [x16, #32]
@@ -69,7 +69,7 @@
     ldr  r12, [r12, #(\index * 4)]
     bx   r12
     .balign 4
-7:  .word g_yz_ret_ctx - (4b + 8)
+7:  .word yukilinker_ret_ctx - (4b + 8)
 8:  .word g_yz_jni_targets - (5b + 8)
     .size \name, .-\name
 .endm
@@ -88,7 +88,37 @@ YZ_JNI_ENTRY yz_jni_entry_6, 6
 YZ_JNI_ENTRY yz_jni_entry_7, 7
 YZ_JNI_ENTRY yz_jni_entry_8, 8
 YZ_JNI_ENTRY yz_jni_entry_9, 9
+YZ_JNI_ENTRY yz_jni_entry_10, 10
+YZ_JNI_ENTRY yz_jni_entry_11, 11
+YZ_JNI_ENTRY yz_jni_entry_12, 12
+YZ_JNI_ENTRY yz_jni_entry_13, 13
+YZ_JNI_ENTRY yz_jni_entry_14, 14
 
 .ltorg
+
+#if defined(__aarch64__)
+#define YUKI_FEATURE_BTI 0
+#define YUKI_FEATURE_PAC 0
+#if defined(__ARM_FEATURE_BTI_DEFAULT) && __ARM_FEATURE_BTI_DEFAULT
+#undef YUKI_FEATURE_BTI
+#define YUKI_FEATURE_BTI 1
+#endif
+#if defined(__ARM_FEATURE_PAC_DEFAULT) && __ARM_FEATURE_PAC_DEFAULT
+#undef YUKI_FEATURE_PAC
+#define YUKI_FEATURE_PAC 2
+#endif
+#if YUKI_FEATURE_BTI | YUKI_FEATURE_PAC
+.section .note.gnu.property, "a"
+.balign 8
+.long 4
+.long 0x10
+.long 5
+.asciz "GNU"
+.long 0xc0000000
+.long 4
+.long YUKI_FEATURE_BTI | YUKI_FEATURE_PAC
+.long 0
+#endif
+#endif
 
 #endif
